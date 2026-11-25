@@ -23,7 +23,7 @@ import { snapshotPage, readSnapshot, matchSnapshots } from './snapshots.mjs';
 
 import { readViews, writeView } from './view-store.mjs';
 import * as history from './history.mjs';
-import { PRICES_BUILTIN, normalizeLitellm, normalizeOpenRouter, mergeCatalog, recommendFor, normKey, toCny, costFrom } from './pricing.mjs';
+import { PRICES_BUILTIN, normalizeLitellm, normalizeOpenRouter, mergeCatalog, recommendFor, sameModelVariant, normKey, toCny, costFrom } from './pricing.mjs';
 import crypto from "node:crypto";
 import os from "node:os";
 import fs from "node:fs";
@@ -42,7 +42,7 @@ try { ({ DatabaseSync } = await import("node:sqlite")); } catch { /* 回退 CLI 
 
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const PANEL_URI = "ui://glm-usage/panel.html";
-const VERSION = "2.9.1";
+const VERSION = "2.10.0";
 const APP_VERSION = "3.18.2";
 const DASHBOARD_ORIGIN = "http://127.0.0.1:8791"; // 仅当用户自建网页版时提示用，不作为依赖
 
@@ -74,12 +74,34 @@ const DEFAULTS = {
 
 /* ---------- 用户配置 ---------- */
 
+// 同步读盘 memo（对齐 history.mjs readHistory 先例）：mtime+size 指纹命中即跳过磁盘读与 JSON.parse。
+// windowFor/priceFor/costOf 每次都读配置，一次 get_insights 会调用数百次 loadConfig，不能每次 readFileSync。
+// 命中返回拷贝而非 memo 本体：setPrices/set_coding_key 等调用方会 mutate 返回值（含嵌套的
+// prices/price_meta/context_windows），绝不能污染 memo。ENOENT/解析失败回落 DEFAULTS 且不缓存负面结果
+// （首次启动无配置文件属常态），写入方走 saveConfig 的 tmp+rename，mtime/size 变化自然失效。
+let _cfgMemo = null; // { mtimeMs, size, cfg }
+function cloneConfig(cfg) {
+  const out = { ...cfg };
+  if (out.context_windows) out.context_windows = { ...out.context_windows };
+  if (out.prices) out.prices = { ...out.prices };
+  if (out.price_meta) out.price_meta = { ...out.price_meta };
+  return out;
+}
 function loadConfig() {
-  try { return { ...DEFAULTS, ...JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")) }; } catch { return { ...DEFAULTS }; }
+  let st;
+  try { st = fs.statSync(CONFIG_FILE); } catch { return { ...DEFAULTS }; }
+  if (_cfgMemo && _cfgMemo.mtimeMs === st.mtimeMs && _cfgMemo.size === st.size) return cloneConfig(_cfgMemo.cfg);
+  let cfg;
+  try { cfg = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")) }; } catch { return { ...DEFAULTS }; }
+  _cfgMemo = { mtimeMs: st.mtimeMs, size: st.size, cfg };
+  return cloneConfig(cfg);
 }
 function saveConfig(cfg) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  // 原子写（对齐 view-store.mjs）：避免面板轮询读到写了一半的 JSON
+  const tmp = CONFIG_FILE + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, CONFIG_FILE);
 }
 function configuredApiKey() {
   return String(process.env.GLM_CODING_PLAN_API_KEY || loadConfig().coding_plan_key || "").trim();
@@ -222,15 +244,106 @@ async function fetchCodingPlan() {
   return { level: json.data?.level || "unknown", limits };
 }
 
+/* ZCode MCP 额度：官方「剩余额度」卡的第三列（ZCode 内置插件 MCP 的每日聚合调用额度）。
+ * 接口与请求头取自官方应用：GET zcode.z.ai/api/v1/mcp/usage，
+ *   Authorization = 账号 JWT，X-Bigmodel-Authorization = 编程套餐凭据，Bigmodel-Target-Type = PERSONAL；
+ * 返回 data.total_usage{used,limit,remaining} 与 data.next_refresh_at（秒）。
+ * ZCode 按提供方家族分账号，身份与套餐凭据必须属于同一侧账号（z.ai 登录账号查不到 bigmodel 侧的套餐，
+ * 反之亦然），所以逐个凭据组合尝试，命中后记住组合，后续轮询只发一次请求。
+ * 只用 ZCode 自身已经发往 zcode.z.ai 的两类凭据：config.json 的家族 provider key、凭据库里的 OAuth access token；
+ * 内嵌浏览器 Cookie 与用户手填的 API Key 仅用于 open.bigmodel.cn，不在此外送。 */
+const MCP_USAGE_URL = "https://zcode.z.ai/api/v1/mcp/usage";
+const MCP_STRATEGY_OK_MS = 10 * 60 * 1000; // 命中的凭据组合有效期：凭据可能轮换，过期后重探
+const MCP_AUTH_FAIL_MS = 60 * 1000;        // 全部组合被拒：一分钟内不再重试（刷新可低至 3s）
+const MCP_NET_FAIL_MS = 10 * 1000;         // 网络错误：短暂退避，恢复后尽快补上这一列
+const MCP_TIMEOUT_MS = 4000;               // 单次请求上限：不让这一列拖慢整个用量载荷
+let _mcpStrategy = null, _mcpFailMemo = null;
+
+// 与官方 buildMcpQuotaAggregateLimit 同口径：limit<=0 视为没有这项额度；百分比按剩余量反推（已用占比）
+function parseMcpUsage(json) {
+  const d = json?.data;
+  if (!json || json.code !== 0 || !d || !d.total_usage) return null;
+  const limit = Math.max(0, Number(d.total_usage.limit) || 0);
+  if (limit <= 0) return null;
+  const remaining = Math.min(Math.max(0, Number(d.total_usage.remaining) || 0), limit);
+  const next = Number(d.next_refresh_at);
+  return {
+    id: "cp:mcp", label: "ZCode MCP", total: limit, used: Math.max(0, Number(d.total_usage.used) || 0), remaining,
+    percent: Math.max(0, Math.min(100, 100 - remaining / limit * 100)),
+    reset_at: Number.isFinite(next) && next > 0 ? Math.floor(next) : null,
+  };
+}
+function loadOAuthAccessToken(family) {
+  try {
+    const cred = JSON.parse(fs.readFileSync(CRED_FILE, "utf8"));
+    // z.ai 登录账号可在应用内关联 bigmodel 账号：关联记录里带 bigmodel 侧的 accessToken
+    const linked = family === "bigmodel" ? JSON.parse(decryptV1(cred["oauth:linked_bigmodel"] || "null")) : null;
+    return String(linked?.accessToken || decryptV1(cred[`oauth:${family}:access_token`] || "")).trim() || null;
+  } catch { return null; }
+}
+function mcpHeaders(identityAuth, planAuth) {
+  return { Authorization: identityAuth, "X-Bigmodel-Authorization": planAuth, "Bigmodel-Target-Type": "PERSONAL" };
+}
+// 候选组合：每个身份先配自身作套餐凭据，再配各家族的 OAuth access token（不含与自身相同的那一个）
+function mcpCandidates() {
+  const identities = loadProviderApiKeys();
+  try { identities.push({ id: "oauth:active_provider", auth: "Bearer " + loadZcodeToken() }); } catch { /* 未登录 z.ai 账号 */ }
+  const planTokens = [];
+  for (const family of ["bigmodel", "zai"]) {
+    const token = loadOAuthAccessToken(family);
+    if (token && !planTokens.includes(token)) planTokens.push(token);
+  }
+  const out = [];
+  for (const a of identities) {
+    out.push({ identity: a.id, plan: "self", headers: mcpHeaders(a.auth, a.auth) });
+    planTokens.forEach((token, i) => { if (a.auth !== "Bearer " + token) out.push({ identity: a.id, plan: "oauth:" + i, headers: mcpHeaders(a.auth, "Bearer " + token) }); });
+  }
+  return out;
+}
+function withTimeout(promise, ms) {
+  let timer;
+  const guard = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("ZCode MCP 额度请求超时")), ms); });
+  return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
+}
+async function fetchMcpQuota({ getJson = (url, headers) => httpsGetJson(url, headers, { includeStatus: true }), candidates = mcpCandidates, now = Date.now } = {}) {
+  if (_mcpFailMemo && now() - _mcpFailMemo.at < _mcpFailMemo.ms) return null;
+  const list = candidates();
+  const ordered = [];
+  if (_mcpStrategy && now() - _mcpStrategy.at < MCP_STRATEGY_OK_MS) {
+    const hit = list.find((c) => c.identity === _mcpStrategy.identity && c.plan === _mcpStrategy.plan);
+    if (hit) ordered.push(hit);
+  }
+  for (const c of list) if (!ordered.includes(c)) ordered.push(c);
+  let networkFailed = false;
+  for (const c of ordered) {
+    let res;
+    try { res = await withTimeout(getJson(MCP_USAGE_URL, c.headers), MCP_TIMEOUT_MS); }
+    catch { networkFailed = true; break; } // 超时/断网：其余组合同样发不出去，直接退避
+    const limit = parseMcpUsage(res?.data);
+    if (limit) {
+      _mcpStrategy = { at: now(), identity: c.identity, plan: c.plan };
+      _mcpFailMemo = null;
+      return limit;
+    }
+    if (c === ordered[0] && _mcpStrategy) _mcpStrategy = null; // 原组合失效（如凭据轮换）：本轮继续试其余组合，下次重新探测
+  }
+  _mcpFailMemo = { at: now(), ms: networkFailed ? MCP_NET_FAIL_MS : MCP_AUTH_FAIL_MS };
+  return null;
+}
+function resetMcpMemo() { _mcpStrategy = null; _mcpFailMemo = null; }
+
 /* ZCode 按「提供方家族」分账号：~/.zcode/v2/config.json 里 provider.<builtin:xxx>.options.apiKey
  * 是应用自身发起对应家族流量所用凭据（如 builtin:bigmodel-start-plan 的 JWT），而 zcodejwttoken
  * 属于 oauth:active_provider 当前家族。billing/balance 的 plans/balances 只返回凭据所属账号的
- * 记录（bigmodel 侧的 Start Plan 套餐在 zai 凭据下不可见），因此逐个凭据查询后按 id 合并。 */
+ * 记录（bigmodel 侧的 Start Plan 套餐在 zai 凭据下不可见），因此逐个凭据查询后按 id 合并。
+ * 只收 zai/bigmodel 家族：本工具的用量接口只面向官方 zai/bigmodel 两个域，其他家族
+ * （anthropic/openai 等）的凭据与用量查询无关，不应随请求外送（最小化凭据暴露面）。 */
 function loadProviderApiKeys() {
   const out = [];
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(ZCODE_DIR, "v2/config.json"), "utf8"));
     for (const [id, p] of Object.entries(cfg.provider || {})) {
+      if (!/bigmodel|zai/i.test(id)) continue; // 非 zai/bigmodel 家族凭据不外送
       const key = String(p?.options?.apiKey || "").trim();
       if (!key || p?.enabled === false) continue;
       out.push({ id, auth: /^Bearer\s/i.test(key) ? key : "Bearer " + key });
@@ -280,10 +393,13 @@ function fmtLocalDayHour(d) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-let detailCache = { at: 0, days: 0, data: null };
+let detailCache = { at: 0, days: 0, data: null, degraded: false };
 async function fetchUsageDetail(days = 7) {
   days = [1, 7, 30].includes(days) ? days : 7;
-  if (detailCache.data && detailCache.days === days && Date.now() - detailCache.at < 5 * 60 * 1000) {
+  // 命中 TTL 按 degraded 分档（对齐 fetchHealth 口径）：任一腿含 error 30 秒，正常 5 分钟，
+  // 避免上游故障期间把错误腿缓存 5 分钟
+  const ttl = detailCache.degraded ? 30 * 1000 : 5 * 60 * 1000;
+  if (detailCache.data && detailCache.days === days && Date.now() - detailCache.at < ttl) {
     return detailCache.data;
   }
   const apiKey = configuredApiKey();
@@ -333,7 +449,7 @@ async function fetchUsageDetail(days = 7) {
     model: model.status === "fulfilled" ? model.value : { error: model.reason?.message },
     mcp: mcp.status === "fulfilled" ? mcp.value : { error: mcp.reason?.message },
   };
-  detailCache = { at: Date.now(), days, data };
+  detailCache = { at: Date.now(), days, data, degraded: !!(data.model?.error || data.mcp?.error) };
   return data;
 }
 
@@ -561,19 +677,30 @@ function historySeries() {
 
 /* ---------- 完整用量载荷（面板与工具共用） ---------- */
 
-async function buildUsagePayload() {
-  const [bal, cp] = await Promise.allSettled([fetchBalance(), fetchCodingPlan()]);
-  const out = bal.status === "fulfilled" ? normalizeBalance(bal.value) : { server_time: 0, fetched_at: Date.now(), plans: [], buckets: [] };
-  out.coding_plan = cp.status === "fulfilled" ? cp.value : { error: cp.reason?.message || "获取失败" };
-  out.balance_error = bal.status === "rejected" ? bal.reason?.message : undefined;
+// 在途构建复用（对齐 officialHealth 的 entry.pending 先例）：get_usage_json/get_usage 都走这里，
+// 面板 3s 轮询在 balance 串行失败期（每凭据 15s 超时）会堆积并发构建——同一时刻只允许一次在途。
+let _usagePending = null;
+function buildUsagePayload() {
+  if (_usagePending) return _usagePending;
+  _usagePending = (async () => {
+    const [bal, cp, mcp] = await Promise.allSettled([fetchBalance(), fetchCodingPlan(), fetchMcpQuota()]);
+    const out = bal.status === "fulfilled" ? normalizeBalance(bal.value) : { server_time: 0, fetched_at: Date.now(), plans: [], buckets: [] };
+    out.coding_plan = cp.status === "fulfilled" ? cp.value : { error: cp.reason?.message || "获取失败" };
+    // ZCode MCP 额度并入编程套餐的额度位（排在两个窗口之后）：速率估算、历史采样与面板列随之复用同一套逻辑；
+    // 取不到（未登录对应家族、接口被拒或网络失败）时不出这一列，与官方一致
+    const mcpLimit = mcp.status === "fulfilled" ? mcp.value : null;
+    if (mcpLimit && !out.coding_plan.error) out.coding_plan = { ...out.coding_plan, limits: [...out.coding_plan.limits, mcpLimit] };
+    out.balance_error = bal.status === "rejected" ? bal.reason?.message : undefined;
 
-  const current = new Map();
-  for (const l of out.coding_plan.limits || []) current.set(l.id, l.used);
-  for (const b of out.buckets) current.set(b.id, b.used);
-  appendHistory(Object.fromEntries(current));
-  out.rates = computeRates(current);
-  out.history = historySeries();
-  return out;
+    const current = new Map();
+    for (const l of out.coding_plan.limits || []) current.set(l.id, l.used);
+    for (const b of out.buckets) current.set(b.id, b.used);
+    appendHistory(Object.fromEntries(current));
+    out.rates = computeRates(current);
+    out.history = historySeries();
+    return out;
+  })().finally(() => { _usagePending = null; });
+  return _usagePending;
 }
 
 /* ================================================================
@@ -627,10 +754,28 @@ function q(sql, params = []) {
 /* ---------- 模型窗口与估价 ---------- */
 
 const MODEL_WINDOWS_BUILTIN = {
+  "glm-5.4": 1000000,
   "glm-5.3": 1000000, "glm-5.3-flash": 1000000, "glm-5.2": 1000000, "glm-5.2-flash": 1000000,
   "glm-5-air": 1000000, "glm-5": 200000, "glm-4.7": 200000, "glm-4.6": 200000, "glm-4.5": 128000,
   "glm-4.5-air": 128000, "glm-4.5-flash": 128000,
 };
+// 未收录模型的窗口估算：窗口至少容得下该模型已完成请求的最大输入——默认档够用就用默认档，否则取不小于它的最小常见档位
+const WINDOW_ESTIMATE_DEFAULT = 200000;
+const WINDOW_ESTIMATE_STEPS = [256000, 512000, 1000000, 2000000];
+const MAX_INPUT_MEMO_MS = 60 * 1000;
+let _maxInputMemo = null;
+function observedMaxInput() {
+  if (!_maxInputMemo || Date.now() - _maxInputMemo.at > MAX_INPUT_MEMO_MS) {
+    const map = new Map();
+    try {
+      if (dbAvailable()) for (const r of q("SELECT model_id m, MAX(input_tokens) n FROM model_usage WHERE status = 'completed' GROUP BY model_id")) {
+        if (Number(r.n) > 0) map.set(normModel(r.m), Number(r.n));
+      }
+    } catch { /* 读不到库时按默认档估算 */ }
+    _maxInputMemo = { at: Date.now(), map };
+  }
+  return _maxInputMemo.map;
+}
 function normModel(modelId) {
   return String(modelId || "").toLowerCase().replace(/^.*[/#]/, "").trim();
 }
@@ -641,7 +786,10 @@ function windowFor(modelId, source = false) {
   if (cfg["*"]) return source ? '通用配置' : Number(cfg["*"]) || null;
   const keys = Object.keys(MODEL_WINDOWS_BUILTIN).sort((a, b) => b.length - a.length);
   for (const k of keys) if (m === k || m.startsWith(k + "-")) return source ? "内置" : MODEL_WINDOWS_BUILTIN[k];
-  return source ? '估算' : 200000;
+  if (source) return '估算';
+  const observed = m ? observedMaxInput().get(m) || 0 : 0;
+  return observed <= WINDOW_ESTIMATE_DEFAULT ? WINDOW_ESTIMATE_DEFAULT
+    : WINDOW_ESTIMATE_STEPS.find((step) => step >= observed) || Math.ceil(observed / 100000) * 100000;
 }
 function priceFor(modelId) {
   const m = normModel(modelId);
@@ -703,13 +851,18 @@ function buildPricingView(args) {
     const norm = normKey(r.model);
     seen.add(norm);
     const price = Array.isArray(cfg.prices?.[norm]) ? cfg.prices[norm] : null;
+    const meta = cfg.price_meta?.[norm] || null;
     return { model: r.model, norm, calls: r.calls, in_t: r.in_t || 0, out_t: r.out_t || 0,
-      price, meta: cfg.price_meta?.[norm] || null, recs: recommendFor(norm, catalog, usdCny) };
+      price, meta, recs: recommendFor(norm, catalog, usdCny),
+      // 现价是按别的条目应用来的（meta.name 记录来源条目）且与当前模型不是同一模型：面板标出，提示核实
+      price_off_model: !!price && !!meta?.name && !sameModelVariant(norm, meta.name) };
   });
   // 已配置但本地无调用记录的键也列出（便于查看来源/清理）
   for (const norm of Object.keys(cfg.prices || {})) {
     if (norm === "*" || seen.has(norm)) continue;
-    localModels.push({ model: norm, norm, calls: 0, in_t: 0, out_t: 0, price: cfg.prices[norm], meta: cfg.price_meta?.[norm] || null, recs: recommendFor(norm, catalog, usdCny) });
+    const meta = cfg.price_meta?.[norm] || null;
+    localModels.push({ model: norm, norm, calls: 0, in_t: 0, out_t: 0, price: cfg.prices[norm], meta, recs: recommendFor(norm, catalog, usdCny),
+      price_off_model: !!cfg.prices[norm] && !!meta?.name && !sameModelVariant(norm, meta.name) });
   }
   const out = { usd_cny: usdCny, prices: cfg.prices || {}, price_meta: cfg.price_meta || {},
     local_models: localModels, catalog: { builtin: Object.keys(PRICES_BUILTIN).length, sources } };
@@ -736,13 +889,21 @@ function setPrices(args) {
   cfg.price_meta ||= {};
   for (const [rawKey, pair] of Object.entries(args?.prices || {})) {
     const key = normKey(rawKey);
+    // 原型链污染防护：对这三个键做 cfg.prices[key]=... 会改写对象原型而非新增普通属性，一律跳过
+    if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     if (!key) continue;
     if (key === "*") { if (pair == null) { delete cfg.prices["*"]; delete cfg.price_meta["*"]; removed++; } continue; }
     if (pair == null) { delete cfg.prices[key]; delete cfg.price_meta[key]; removed++; continue; }
-    // [输入, 输出] 必填；[缓存读, 缓存写] 可选（null 占位表示未配置，落盘时剔除）
-    const nums = Array.isArray(pair) ? pair.filter((v) => v != null).map(Number) : null;
-    if (!nums || nums.length < 2 || nums.length > 4 || !nums.every((v) => Number.isFinite(v) && v >= 0 && v <= 10000))
+    // [输入, 输出] 必填；[缓存读, 缓存写] 可选（null 占位 = 未配置）。逐位校验、只裁剪尾部 null：
+    // 内部 null 必须保留（[in,out,null,cw] 表示缓存读未配置而缓存写已配置；costFrom 对缓存读按
+    // 输入价兜底，get_pricing 按 arr[2]==null 展示）。旧实现 filter(v=>v!=null) 会把内部 null 前移，
+    // 导致缓存写价被静默当成缓存读价落盘。
+    const nums = Array.isArray(pair) ? pair.map((v) => (v == null ? null : Number(v))) : null;
+    const okNum = (v) => v != null && Number.isFinite(v) && v >= 0 && v <= 10000;
+    if (!nums || nums.length < 2 || nums.length > 4 ||
+        nums.some((v, i) => (i < 2 || v != null) && !okNum(v)))
       throw new Error(`价格需为 [输入, 输出, 缓存读?, 缓存写?]（¥/百万 tokens，0~10000）: ${rawKey}`);
+    while (nums.length > 2 && nums[nums.length - 1] == null) nums.pop(); // 仅裁剪末尾连续的 null
     cfg.prices[key] = nums.length > 2 ? nums : [nums[0], nums[1]];
     const meta = args?.meta?.[rawKey] || args?.meta?.[key];
     cfg.price_meta[key] = meta && typeof meta === "object" ? meta : { source: "manual", at: Date.now() };
@@ -1130,8 +1291,21 @@ function priceCoverage(rows) {
   return { cost: rows.length && covered === rows.length ? total : null, priced_models: covered, total_models: rows.length };
 }
 
+// 新会话放行窗口：会话创建后首个请求可能持续数十秒，期间 model_usage 里还没有它的行
+const FRESH_SESSION_MS = 60 * 60 * 1000;
+// 变更指纹（面板每 2s 轮询，<1ms）：sessions 段只在会话增删/新建/归档时变化 → 面板立即重拉；
+// usage 段随任一会话更新或请求落库变化 → 面板按节拍重拉。与 get_insights 响应的 change 字段同构。
+function fetchChanges() {
+  openDb();
+  const s = q(`SELECT COUNT(*) n, MAX(time_created) c, MAX(time_updated) u, SUM(time_archived IS NOT NULL) a
+    FROM session WHERE time_deleted IS NULL`)[0] || {};
+  const m = q(`SELECT MAX(rowid) m FROM model_usage`)[0] || {};
+  return { sessions: `${s.n ?? 0}:${s.c ?? 0}:${s.a ?? 0}`, usage: `${s.u ?? 0}:${m.m ?? 0}` };
+}
 function fetchInsights(range, day) {
   openDb();
+  // 指纹先于数据读取：期间若有变更，指纹偏旧只会多触发一次重拉，不会漏掉
+  const change = fetchChanges();
   const rangeFrom = rangeStart(range);
   const [from, until] = day ? localDayBounds(day) : [rangeFrom, null];
   const rng = day ? "mu.started_at >= ? AND mu.started_at < ?" : from > 0 ? "mu.started_at >= ?" : "1=1";
@@ -1278,25 +1452,37 @@ function fetchInsights(range, day) {
 
   // ---- 会话卡片 ----
   const srng = alias => `AND ${rng.replaceAll("mu.", alias + ".")}`;
-  const sessParams = Array.from({length: 5}, () => params).flat();
+  // 下面 5 处 ${srng(...)} 子查询（m2 steps / m3 tokens / m4 output_t / m5 model_ms / mu EXISTS）
+  // 与 SESS_SUBQUERY_COUNT 一一对应——每处各注入一组 params，增删子查询必须同步改这个数。
+  const SESS_SUBQUERY_COUNT = 5;
+  const sessParams = Array.from({ length: SESS_SUBQUERY_COUNT }, () => params).flat();
   // 有些跨午夜的工具回执发生在模型请求的次日。
   const extraActivity = day ? `OR EXISTS (SELECT 1 FROM tool_usage at WHERE at.session_id=s.id AND at.started_at>=? AND at.started_at<?)
     OR EXISTS (SELECT 1 FROM part p WHERE p.session_id=s.id AND p.time_created>=? AND p.time_created<? AND json_extract(p.data,'$.type')='tool')` : '';
   if (day) sessParams.push(...params,...params);
+  // 新会话放行：请求记录在请求结束时才写入，首个请求进行中的会话按上面的 EXISTS 查不到。
+  // 创建于范围起点与近 FRESH_SESSION_MS 内、且还没有任何非标题请求的会话先入列表（卡片 fresh=true）。
+  // mn 子查询不带范围占位符，不占 SESS_SUBQUERY_COUNT；放行参数接在其后。
+  const freshFrom = Math.max(from || 0, Date.now() - FRESH_SESSION_MS);
+  sessParams.push(freshFrom);
+  if (day) sessParams.push(until);
   const sessions = q(`SELECT s.id, s.title, s.directory, s.parent_id, s.task_type,
       s.time_created, s.time_updated, s.time_archived, s.time_compacting,
       (SELECT COUNT(*) FROM turn_usage tu WHERE tu.session_id = s.id) turns,
       (SELECT COUNT(*) FROM model_usage m2 WHERE m2.session_id = s.id AND m2.query_source != 'session_title' ${srng("m2")}) steps,
-      (SELECT SUM(m3.computed_total_tokens) FROM model_usage m3 WHERE m3.session_id = s.id ${srng("m3")}) tokens,
-      (SELECT SUM(m4.output_tokens) FROM model_usage m4 WHERE m4.session_id = s.id ${srng("m4")}) output_t,
-      (SELECT SUM(m5.duration_ms) FROM model_usage m5 WHERE m5.session_id = s.id ${srng("m5")}) model_ms,
+      -- m3/m4/m5 与 m2/KPI 口径统一：排除 session_title 后台生成的标题请求
+      (SELECT SUM(m3.computed_total_tokens) FROM model_usage m3 WHERE m3.session_id = s.id AND m3.query_source != 'session_title' ${srng("m3")}) tokens,
+      (SELECT SUM(m4.output_tokens) FROM model_usage m4 WHERE m4.session_id = s.id AND m4.query_source != 'session_title' ${srng("m4")}) output_t,
+      (SELECT SUM(m5.duration_ms) FROM model_usage m5 WHERE m5.session_id = s.id AND m5.query_source != 'session_title' ${srng("m5")}) model_ms,
       -- 最近请求优先取 completed（取消/出错行用量全零，会让会话卡上下文显示 0）；id 兜底保证 model/ctx 取同一行
       (SELECT m6.model_id FROM model_usage m6 WHERE m6.session_id = s.id AND m6.query_source != 'session_title' ORDER BY (m6.status='completed') DESC, m6.started_at DESC, m6.id DESC LIMIT 1) last_model,
       (SELECT m7.input_tokens FROM model_usage m7 WHERE m7.session_id = s.id AND m7.query_source != 'session_title' ORDER BY (m7.status='completed') DESC, m7.started_at DESC, m7.id DESC LIMIT 1) last_ctx,
       (SELECT m8.id FROM message m8 WHERE m8.session_id = s.id AND COALESCE(json_extract(m8.data,'$.metadata.visibility'),'') != 'model-only' ORDER BY m8.time_created DESC LIMIT 1) last_msg_id,
       (SELECT json_extract(m9.data,'$.role') FROM message m9 WHERE m9.session_id = s.id AND COALESCE(json_extract(m9.data,'$.metadata.visibility'),'') != 'model-only' ORDER BY m9.time_created DESC LIMIT 1) last_msg_role
     FROM session s
-    WHERE s.time_deleted IS NULL AND (EXISTS (SELECT 1 FROM model_usage mu WHERE mu.session_id = s.id ${srng("mu")}) ${extraActivity})
+    WHERE s.time_deleted IS NULL AND (EXISTS (SELECT 1 FROM model_usage mu WHERE mu.session_id = s.id ${srng("mu")}) ${extraActivity}
+      OR (s.time_created >= ? ${day ? "AND s.time_created < ?" : ""}
+        AND NOT EXISTS (SELECT 1 FROM model_usage mn WHERE mn.session_id = s.id AND mn.query_source != 'session_title')))
     ORDER BY s.time_updated DESC LIMIT 200`, sessParams);
 
   // 会话卡上下文构成（对齐 dsh：卡片环为最近请求的七类构成）。
@@ -1345,11 +1531,13 @@ function fetchInsights(range, day) {
       tokens: Number(s.tokens || 0), output: Number(s.output_t || 0),
       model_ms: ms(s.model_ms), model: s.last_model ? normModel(s.last_model) : null,
       context: Number(s.last_ctx || 0), window: windowFor(s.last_model),
+      // 还没有任何非标题请求的会话（经上面的放行分支入列）：面板据此标「首个请求进行中」
+      fresh: !(Number(s.steps || 0) > 0) && !s.last_model,
       cost: null, last_msg: lastMsg, parts: partsById.get(s.id) || null,
     };
   });
 
-  return { day: day || null, range: range || "all", from, to: Date.now(), generated_at: Date.now(), kpis, daily, daily7, heatmap, models, tools, commands, skills, sessions: sessOut, current_id: (sessions.find((s) => !s.parent_id) || {}).id || null };
+  return { day: day || null, range: range || "all", from, to: Date.now(), generated_at: Date.now(), kpis, daily, daily7, heatmap, models, tools, commands, skills, sessions: sessOut, current_id: (sessions.find((s) => !s.parent_id) || {}).id || null, change };
 }
 
 function fetchSessionsList() {
@@ -1425,7 +1613,8 @@ function fetchSessionContext(sessionId) {
 
   const turns = tu.length || new Set(steps.map((r) => r.turn).filter(Boolean)).size;
   const live = liveComposition(sessionId);
-  const lastModelId = steps.length ? steps[steps.length - 1].model : null;
+  // 没有用量记录的老会话（model_usage 尚未落库）回退到请求日志里的模型，会话信息的模型/窗口不留空
+  const lastModelId = steps.length ? steps[steps.length - 1].model : live?.model || null;
 
   // ---- Context Stats 卡片（对齐 dsh-context 会话页） ----
   const toolRows = q(`SELECT tool_name name, COUNT(*) count FROM tool_usage WHERE session_id = ?
@@ -1864,6 +2053,12 @@ const TOOLS = [
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
   {
+    name: "get_changes",
+    description: "Cheap change fingerprint of local session/usage data (session count, newest session, archived count, latest session update, latest request row). Meant for polling: compare with the `change` field of get_insights and refetch only when it differs. Read-only, local, under 1ms.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  },
+  {
     name: "get_context_item",
     description: "Read one context item's text from the latest or previous local request. Bounded to 32k characters, read-only.",
     inputSchema: { type: "object", properties: { session_id: { type: "string" }, item_id: { type: "string" }, snapshot_key: { type: "string" }, prev: { type: "boolean" } }, required: ["session_id", "item_id"], additionalProperties: false },
@@ -1969,6 +2164,10 @@ async function handleToolCall(name, args) {
   }
   if (name === "get_activity" || name === "get_activity_detail") {
     try { return { content: [{ type: "text", text: JSON.stringify({ ok: true, data: name === "get_activity_detail" ? activityDetail(args) : fetchActivity(args) }) }] }; }
+    catch (e) { return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: e.message }) }], isError: true }; }
+  }
+  if (name === "get_changes") {
+    try { return { content: [{ type: "text", text: JSON.stringify({ ok: true, data: fetchChanges() }) }] }; }
     catch (e) { return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: e.message }) }], isError: true }; }
   }
   if (name === "get_day_sessions") {
@@ -2174,4 +2373,6 @@ async function dispatch(line) {
 export const __internals = {
   readIoEntries, readLatestIoEntry, readTailIoEntries,
   fetchHealth, fetchInsights, fetchFleet, ensureActivityBuckets, activityTop, activityPickSessions, q, openDb,
+  loadProviderApiKeys,
+  parseMcpUsage, mcpHeaders, fetchMcpQuota, resetMcpMemo,
 };

@@ -41,7 +41,10 @@ function loadConfig() {
   try { return { ...DEFAULTS, ...JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")) }; } catch { return { ...DEFAULTS }; }
 }
 function saveConfig(cfg) {
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  // 原子写（对齐 plugin/mcp/view-store.mjs）：避免轮询读到写了一半的 JSON
+  const tmp = CONFIG_FILE + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+  fs.renameSync(tmp, CONFIG_FILE);
 }
 function configuredApiKey() {
   return String(process.env.GLM_CODING_PLAN_API_KEY || loadConfig().coding_plan_key || "").trim();
@@ -80,8 +83,30 @@ function loadDeviceMid() {
   return JSON.parse(fs.readFileSync(TELEMETRY_FILE, "utf8")).deviceMid;
 }
 
-// 从 ZCode 内嵌浏览器的 Cookie 库读取 bigmodel.cn 登录令牌（该库中此值为明文）
+// 从 ZCode 内嵌浏览器的 Cookie 库读取 bigmodel.cn 登录令牌（该库中此值为明文）。
+// 进程内缓存（对齐 plugin/mcp/server.mjs 的 F1 模式）：面板按 refresh_seconds 轮询，若每次都
+// 整库拷贝 Chromium Cookie DB，既浪费磁盘 I/O 也可能拷出撕裂副本。成功缓存 10 分钟、
+// 失败（未登录）缓存 60 秒；上游判定令牌失效时由 fetchCodingPlan 调 invalidateCodingPlanToken() 清除。
+let _codingPlanTokenMemo = null; // { at, ok, value | error }
+const TOKEN_MEMO_OK_MS = 10 * 60 * 1000;
+const TOKEN_MEMO_ERR_MS = 60 * 1000;
+function invalidateCodingPlanToken() { _codingPlanTokenMemo = null; }
 function loadCodingPlanToken() {
+  if (_codingPlanTokenMemo) {
+    const age = Date.now() - _codingPlanTokenMemo.at;
+    if (_codingPlanTokenMemo.ok && age < TOKEN_MEMO_OK_MS) return _codingPlanTokenMemo.value;
+    if (!_codingPlanTokenMemo.ok && age < TOKEN_MEMO_ERR_MS) throw new Error(_codingPlanTokenMemo.error);
+  }
+  try {
+    const value = readCodingPlanTokenFromCookieDb();
+    _codingPlanTokenMemo = { at: Date.now(), ok: true, value };
+    return value;
+  } catch (e) {
+    _codingPlanTokenMemo = { at: Date.now(), ok: false, error: e.message };
+    throw e;
+  }
+}
+function readCodingPlanTokenFromCookieDb() {
   const { execFileSync } = require("node:child_process");
   const tmp = path.join(os.tmpdir(), `zcode-cookies-${process.pid}.db`);
   fs.copyFileSync(EMBEDDED_COOKIE_DB, tmp);
@@ -135,6 +160,7 @@ async function fetchCodingPlan() {
   const json = await httpsGetJson("https://open.bigmodel.cn/api/monitor/usage/quota/limit", { Authorization: token });
   if (!json.success) {
     const authRejected = json.code === 1001 || /身份验证|鉴权|令牌/.test(json.msg || "");
+    if (authRejected && !apiKey) invalidateCodingPlanToken(); // 登录态可能已轮换，下次轮询重读 Cookie
     throw new Error(authRejected ? noCredHint : json.msg || `接口返回 code=${json.code}`);
   }
   const limits = (json.data?.limits || []).map((l, i) => ({
@@ -163,10 +189,13 @@ function fmtLocalDayHour(d) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-let detailCache = { at: 0, days: 0, data: null }; // 5 分钟服务端缓存，避免高频打官方接口
+let detailCache = { at: 0, days: 0, data: null, degraded: false }; // 服务端缓存：正常 5 分钟，含错误腿 30 秒
 async function fetchUsageDetail(days = 7) {
   days = [1, 7, 30].includes(days) ? days : 7;
-  if (detailCache.data && detailCache.days === days && Date.now() - detailCache.at < 5 * 60 * 1000) {
+  // 命中 TTL 按 degraded 分档（对齐 fetchHealth 口径）：任一腿含 error 30 秒，正常 5 分钟，
+  // 避免上游故障期间把错误腿缓存 5 分钟
+  const ttl = detailCache.degraded ? 30 * 1000 : 5 * 60 * 1000;
+  if (detailCache.data && detailCache.days === days && Date.now() - detailCache.at < ttl) {
     return detailCache.data;
   }
   const apiKey = configuredApiKey();
@@ -216,17 +245,21 @@ async function fetchUsageDetail(days = 7) {
     model: model.status === "fulfilled" ? model.value : { error: model.reason?.message },
     mcp: mcp.status === "fulfilled" ? mcp.value : { error: mcp.reason?.message },
   };
-  detailCache = { at: Date.now(), days, data };
+  detailCache = { at: Date.now(), days, data, degraded: !!(data.model?.error || data.mcp?.error) };
   return data;
 }
 
 /* ---------- 官方系统健康度（model-performance-day：Decode 速度 + 成功率） ---------- */
 
-let healthCache = { at: 0, days: 0, data: null };
+let healthCache = { at: 0, days: 0, data: null }; // 成功缓存 5 分钟
+let healthErrCache = { at: 0, days: 0, msg: null }; // 失败负缓存 30 秒（对齐 server.mjs officialHealth 口径，避免故障期每轮询都打上游）
 async function fetchHealth(days = 7) {
   days = [1, 7, 30].includes(days) ? days : 7;
   if (healthCache.data && healthCache.days === days && Date.now() - healthCache.at < 5 * 60 * 1000) {
     return healthCache.data;
+  }
+  if (healthErrCache.msg && healthErrCache.days === days && Date.now() - healthErrCache.at < 30 * 1000) {
+    throw new Error(healthErrCache.msg);
   }
   const apiKey = configuredApiKey();
   const token = apiKey || loadCodingPlanToken();
@@ -235,24 +268,35 @@ async function fetchHealth(days = 7) {
       startTime: fmtLocalDayHour(new Date(Date.now() - days * 86400 * 1000)),
       endTime: fmtLocalDayHour(new Date()),
     }).toString();
-  const json = await httpsGetJson(url, { Authorization: token });
-  if (!json.success) throw new Error(json.msg || `health code=${json.code}`);
-  const d = json.data || {};
-  const data = {
-    xTime: d.x_time || [],
-    lite: d.liteDecodeSpeed || [],
-    proMax: d.proMaxDecodeSpeed || [],
-    liteOk: d.liteSuccessRate || [],
-    proMaxOk: d.proMaxSuccessRate || [],
-  };
-  healthCache = { at: Date.now(), days, data };
-  return data;
+  try {
+    const json = await httpsGetJson(url, { Authorization: token });
+    if (!json.success) throw new Error(json.msg || `health code=${json.code}`);
+    const d = json.data || {};
+    const data = {
+      xTime: d.x_time || [],
+      lite: d.liteDecodeSpeed || [],
+      proMax: d.proMaxDecodeSpeed || [],
+      liteOk: d.liteSuccessRate || [],
+      proMaxOk: d.proMaxSuccessRate || [],
+    };
+    healthCache = { at: Date.now(), days, data };
+    healthErrCache = { at: 0, days: 0, msg: null };
+    return data;
+  } catch (e) {
+    healthErrCache = { at: Date.now(), days, msg: e.message };
+    throw e;
+  }
 }
 
 /* ---------- 历史采样与速率 ---------- */
 
 function readHistory() {
-  try { return JSON.parse(fs.readFileSync(HISTORY_FILE, "utf8")); } catch { return []; }
+  // history.json 为合法 JSON 但不是数组（如被误写成对象）时返回 []：
+  // 否则 /api/usage 的 then 内 throw 无 catch，响应会悬挂
+  try {
+    const data = JSON.parse(fs.readFileSync(HISTORY_FILE, "utf8"));
+    return Array.isArray(data) ? data : [];
+  } catch { return []; }
 }
 
 function appendHistory(values) { // values: {id: used}
@@ -260,8 +304,14 @@ function appendHistory(values) { // values: {id: used}
   const minGap = Math.max(10, Number(loadConfig().sample_seconds) || 60);
   const h = readHistory();
   const last = h[h.length - 1];
-  if (last && t - last.t < minGap) last.values = values; // 间隔内的样本覆盖
-  else h.push({ t, values });
+  let changed = true;
+  if (last && t - last.t < minGap) {
+    // 合并语义对齐 plugin/mcp/history.mjs：balance 失败周期缺桶 ids 时不再抹掉末条先前记录
+    const merged = { ...last.values, ...values };
+    changed = JSON.stringify(last.values) !== JSON.stringify(merged);
+    last.values = merged;
+  } else h.push({ t, values });
+  if (!changed) return; // 值未变不写盘（对齐 history.mjs：避免轮询稳定期每周期重写文件）
   const cutoff = t - 48 * 3600;
   const pruned = h.filter((x) => x.t >= cutoff);
   try { fs.writeFileSync(HISTORY_FILE, JSON.stringify(pruned), { mode: 0o600 }); } catch { /* 忽略 */ }
@@ -669,8 +719,6 @@ async function load() {
     var d = j.data;
     tick = REFRESH;
     document.getElementById("dot").className = "dot";
-    var upd = document.getElementById("updated");
-    if (upd) upd.textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN");
 
     /* Coding Plan hero：首建卡片，之后仅打补丁 */
     var hero = document.getElementById("hero");
@@ -725,7 +773,7 @@ async function load() {
         st.textContent = p.status === "active" ? "生效中" : p.status === "expired" ? "已到期" : esc(p.status);
         card.querySelector(".pname").textContent = p.name;
         card.querySelector(".life").textContent = "有效期至 " + (p.ends_at ? new Date(p.ends_at * 1000).toLocaleString("zh-CN") : "长期") + " · 剩 " + until(p.ends_at);
-        var buckets = d.buckets.filter(function (b) { return b.plan_id === p.plan_id_raw; });
+        var buckets = d.buckets.filter(function (b) { return b.plan_id === p.plan_id; });
         var pw = card.querySelector(".pwrap");
         if (pw.children.length !== buckets.length) pw.innerHTML = buckets.map(function (b) { return sectionHTML(b); }).join("");
         buckets.forEach(function (b, bi) {
@@ -946,7 +994,6 @@ const server = http.createServer((req, res) => {
     Promise.allSettled([fetchBalance(), fetchCodingPlan()])
       .then(([bal, cp]) => {
         const out = bal.status === "fulfilled" ? normalizeBalance(bal.value) : { server_time: 0, plans: [], buckets: [] };
-        out.plans = out.plans.map((p, i) => ({ ...p, plan_id_raw: (bal.value?.plans || [])[i]?.plan_id }));
         out.coding_plan = cp.status === "fulfilled" ? cp.value : { error: cp.reason?.message || "获取失败" };
         out.balance_error = bal.status === "rejected" ? bal.reason?.message : undefined;
 
@@ -1055,6 +1102,7 @@ function normalizeBalance(data) {
     status: p.status === "active" && p.ends_at && p.ends_at <= nowSec ? "expired" : (p.status || "unknown"),
     starts_at: p.starts_at,
     ends_at: p.ends_at,
+    plan_id: p.plan_id, // 供前端按 plan_id 关联余额桶（不再按数组下标对位）
   }));
   const buckets = (data.balances || []).map((b) => {
     const used = b.used_units || 0;

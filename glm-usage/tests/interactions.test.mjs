@@ -47,6 +47,17 @@ test('donut identities remain stable when a zero-valued category appears', () =>
   assert(!after.includes('NaN'));
   r.highlightDonut({closest:()=>null});
 });
+test('donut center shows the bare value while the legend row and tooltip keep the count suffix', () => {
+  const r=runtime(), d=donutHarness();
+  Object.assign(d.rows[0].dataset,{value:'1m 8s · 22次',center:'1m 8s'});
+  r.highlightDonut(d.rows[0]); assert.equal(d.value.textContent,'1m 8s'); assert.equal(d.label.textContent,'缓存读取');
+  delete d.rows[0].dataset.center; r.highlightDonut(d.rows[0]); assert.equal(d.value.textContent,'1m 8s · 22次'); // 无 data-center 的旧结构回退整串
+  r.durMs=ms=>(ms/1000)+'s';
+  const html=r.donutLegendBlock([{n:'模型等待',v:68000,c:'red',sub:'22次'}],'68s','活跃时长',108,true);
+  assert(html.includes('data-center="68s"')); assert(html.includes('data-value="68s · 22次"')); assert(html.includes('<span class="v">68s · 22次</span>')); assert(html.includes(' · 22次 · 100%'));
+  const tokens=r.donutLegendBlock([{n:'缓存读取',v:900,c:'green'}],'900','总用量',108);
+  assert(tokens.includes('data-center="900"')); assert(tokens.includes('data-value="900"'));
+});
 test('agent hover overrides a pin temporarily and links cards, rows and the correct edge', () => {
   const nodes=['lead','a','a','b','b'].map(agent=>element({agent}));
   const edges=['a','b'].map(edge=>element({edge},'g'));

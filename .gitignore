@@ -1,0 +1,4 @@
+# 本地工具产物（glm-usage/.gitignore 已有同款；根目录补齐避免永远挂在 git status）
+.mimosa/
+.playwright-cli/
+.DS_Store

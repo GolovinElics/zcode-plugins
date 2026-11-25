@@ -15,8 +15,6 @@ var until = function(sec, short){
   return (dd ? dd + " 天 " : "") + hh + " 小时 " + mm + " 分";
 };
 var esc = function(s){ return String(s).replace(/[&<>"]/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]; }); };
-var lvClass = function(p){ return p >= 90 ? "lv-bad" : p >= 70 ? "lv-mid" : "lv-ok"; };
-var lvColor = function(p){ return p >= 90 ? "var(--bad)" : p >= 70 ? "var(--mid)" : "var(--ok)"; };
 function applyTheme(t){
   document.documentElement.setAttribute("data-theme", t);
   try { localStorage.setItem("glm-theme", t); } catch(e){}
@@ -37,10 +35,12 @@ function cnum(n){
 }
 function durMs(ms){
   if (ms == null) return "—";
-  if (ms >= 3600000) return Math.floor(ms/3600000) + "h" + Math.round(ms%3600000/60000) + "m";
-  if (ms >= 60000) return Math.floor(ms/60000) + "m" + Math.round(ms%60000/1000) + "s";
-  if (ms >= 1000) return (ms/1000).toFixed(1) + "s";
-  return Math.round(ms) + "ms";
+  if (!(ms > 0)) return "0ms";
+  // 先按最小显示单位四舍五入再拆分：59.6s 进位后不再出现「1m 60s」「60.0s」「1000ms」这类读数
+  if (ms >= 3599500) { const m = Math.round(ms / 60000); return Math.floor(m / 60) + "h" + (m % 60) + "m"; }
+  if (ms >= 59950) { const s = Math.round(ms / 1000); return Math.floor(s / 60) + "m" + (s % 60) + "s"; }
+  if (ms >= 1000) return (Math.round(ms / 100) / 10).toFixed(1) + "s";
+  const rounded = Math.round(ms); return rounded >= 1000 ? "1.0s" : rounded + "ms";
 }
 function agoTs(ts){
   if (!ts) return "—";
@@ -59,18 +59,19 @@ var SK = (function () {
     return '<i class="sk' + (x ? " " + x : "") + '" style="width:' + w + ";height:" + h
       + ";--sk-d:" + ((i || 0) * 0.09).toFixed(2) + 's"></i>';
   }
-  function quota(i, full) { /* 套餐配额区：head + meter + 用量行（full 含速率行与走势） */
+  function quota(i, full) { /* 额度列：标签 + 剩余大字/重置 + 进度条 + 剩余行（full 含速率行与走势） */
     return '<div class="quotaSection">'
-      + '<div class="quotaHead">' + b("36%", "13px", i) + b("24%", "13px", i) + "</div>"
+      + '<div class="qLabel">' + b("32%", "14px", i) + "</div>"
+      + '<div class="qHead">' + b("18%", "18px", i) + b("36%", "11px", i) + "</div>"
       + '<div class="meter"><i class="sk" style="width:46%;height:100%;--sk-d:' + ((i + 1) * 0.09).toFixed(2) + 's"></i></div>'
-      + '<div class="qLine">' + b("64%", "10px", i + 2) + "</div>"
-      + (full ? '<div class="qLine">' + b("46%", "10px", i + 3) + "</div>" + '<div class="sparkBox spark">' + b("100%", "38px", i + 4) + "</div>" : "")
+      + '<div class="qLine">' + b("58%", "11px", i + 2) + "</div>"
+      + (full ? '<div class="qLine">' + b("44%", "11px", i + 3) + "</div>" + '<div class="sparkRow"><div class="sparkBox spark">' + b("100%", "26px", i + 4) + "</div>" + b("74px", "10px", i + 5) + "</div>" : "")
       + "</div>";
   }
   var R = {
     hero: function () {
-      return '<section class="card hero"><div class="heroHead">' + b("170px", "26px", 0) + b("58px", "20px", 1) + b("150px", "14px", 2) + "</div>"
-        + '<div class="quotaWrap" id="heroWrap">' + quota(1, true) + quota(5, true) + "</div></section>";
+      return '<section class="card hero"><div class="heroHead">' + b("170px", "29px", 0) + b("58px", "20px", 1) + b("200px", "14px", 2) + "</div>"
+        + '<div class="quotaWrap" id="heroWrap">' + quota(1, true) + quota(5, true) + quota(9, true) + "</div></section>";
     },
     plans: function () {
       function card(i) {
@@ -259,7 +260,7 @@ function smoothPath(xy) {
   return out;
 }
 function sparkline(pts, color, key) {
-  if (!pts || pts.length < 2) return '<div class="sparkCap"><span>走势将随采样积累显示（本机定时记录已用量）</span></div>';
+  if (!pts || pts.length < 2) return ""; // 采样不足时留空：说明文字由所在列的标题行承担
   var W = 224, H = 26, pad = 3, pp = downsample(pts, 90);
   var vs = pp.map(function(p){ return p[1]; });
   var t0 = pp[0][0], t1 = pp[pp.length - 1][0], v0 = Math.min.apply(null, vs), v1 = Math.max.apply(null, vs);
@@ -274,35 +275,56 @@ function sparkline(pts, color, key) {
     + '<stop offset="0" stop-color="' + color + '" stop-opacity=".22"/><stop offset="1" stop-color="' + color + '" stop-opacity="0"/>'
     + '</linearGradient></defs>'
     + '<path d="' + area + '" fill="url(#' + gid + ')"/>'
-    + '<path d="' + line + '" fill="none" stroke="' + color + '" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>'
-    + '<div class="sparkCap"><span>近 48 小时已用 · 本机采样</span><span>' + pp.length + ' 点</span></div>';
+    + '<path d="' + line + '" fill="none" stroke="' + color + '" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>';
 }
 function etaParts(b, rate){
   if (!rate) return '速率 <b>采样中…</b><span class="sep">·</span>预计触顶 —';
   var eta = b.total > 0 ? (b.total - b.used) / rate.per_hour : 0;
   var toReset = b.reset_at ? (b.reset_at - Math.floor(Date.now()/1000)) : Infinity;
-  var h = Math.floor(eta), m = Math.round((eta - h) * 60);
-  var txt = eta >= 24 ? Math.floor(eta/24) + " 天后" : (h + " 时 " + m + " 分后");
+  // 先整体四舍五入到分钟再拆分：否则 15 时 59.6 分会显示成「15 时 60 分后」
+  var totalMin = Math.round(eta * 60), h = Math.floor(totalMin / 60), m = totalMin % 60;
+  var txt = !totalMin ? "即将触顶" : h >= 24 ? Math.floor(h/24) + " 天 " + (h % 24) + " 时后" : (h + " 时 " + m + " 分后");
   var danger = eta * 3600 < toReset;
-  return '速率 <b>' + fmt(Math.round(rate.per_hour)) + "/时</b>（" + rate.span_min + " 分钟样本）"
-    + '<span class="sep">·</span>预计触顶 <b class="' + (danger ? "danger" : "") + '">' + txt + "</b>"
-    + (danger ? "" : ' <span class="safe">✓ 重置前够用</span>');
+  // 紧凑列宽下一行放不下「样本时长 + 触顶 + 够用」三段：样本时长与「重置前够用」结论放进提示框
+  return '速率 <b data-tip="按最近 ' + rate.span_min + ' 分钟样本估算">' + fmt(Math.round(rate.per_hour)) + "/时</b>"
+    + '<span class="sep">·</span>预计触顶 <b class="' + (danger ? "danger" : "") + '"' + (danger ? "" : ' data-tip="重置前够用"') + '>' + txt + "</b>";
 }
 
 /* ---- 用量页 ---- */
 var built = { hero: false, heroErr: null, planN: -1, spark: {} };
-function sectionHTML(b) {
-  return '<div class="quotaSection">'
-    + '<div class="quotaHead"><span class="qLabel">' + esc(b.label || b.show_name || "") + '</span>'
-    + '<span class="qMeta"><span class="qPct"></span><span class="qReset"></span></span></div>'
-    + '<div class="meter"><i style="width:0%"></i></div>'
-    + '<div class="qLine l1"></div><div class="qLine l2"></div><div class="sparkBox spark"></div></div>';
+/* 额度列统一按「剩余」口径展示（对齐官方「剩余额度」卡）：大字与进度条都是剩余占比。
+   常态用各列的身份色（蓝 / 绿 / 橙，与官方一致），剩余偏低时才切到告警色。 */
+var QUOTA_COLORS = ["var(--acc)", "var(--ok)", "var(--c-schema)"];
+function remainPct(b) { return b && b.total > 0 ? Math.max(0, Math.min(100, (Number(b.remaining) || 0) / b.total * 100)) : null; }
+/* 剩余读数向下取整（≥10% 取整、<10% 保留一位小数）：99.6% 不四舍五入成 100%，剩余量宁可少报不多报 */
+function remainTxt(p) { return p == null ? "—" : (p >= 10 ? String(Math.floor(p)) : (Math.floor(p * 10) / 10).toFixed(1)) + "%"; }
+function remainClass(p) { return p == null ? "" : p <= 10 ? " crit" : p <= 30 ? " low" : ""; }
+function quotaUnit(b) { return b && b.id === "cp:mcp" ? " 次" : ""; }
+function qNum(n) { return n >= 1e6 ? fmtK(n) : fmt(n); } // 积分额度给完整数字；上亿的叠加包 tokens 用中文紧凑读数
+/* 重置时间：20 小时内给倒计时（5 小时窗口看剩余多久更直观），更远给日期（每周 / 每日额度） */
+function quotaResetText(b) {
+  if (!b || !b.reset_at) return "";
+  var left = b.reset_at - Math.floor(Date.now() / 1000);
+  if (left <= 0) return "即将重置";
+  if (left > 20 * 3600) { var d = new Date(b.reset_at * 1000); return (d.getMonth() + 1) + "月" + d.getDate() + "日重置"; }
+  return (left >= 3600 ? Math.floor(left / 3600) + " 时 " : "") + Math.floor(left % 3600 / 60) + " 分后重置";
 }
-function patchSection(el, b, l1html, l2html, sparkHtml, sparkKey) {
+function sectionHTML(b, i) {
+  var mcp = b.id === "cp:mcp";
+  return '<div class="quotaSection" style="--qc:' + QUOTA_COLORS[i % QUOTA_COLORS.length] + '">'
+    + '<div class="qLabel">' + esc(b.label || b.show_name || "")
+    + (mcp ? '<i class="qInfo" data-tip="ZCode 内置插件 MCP 的聚合调用额度，每日重置" aria-label="ZCode 内置插件 MCP 的聚合调用额度，每日重置">i</i>' : "") + "</div>"
+    + '<div class="qHead"><span class="qPct"></span><span class="qReset"></span></div>'
+    + '<div class="meter"><i style="width:0%"></i></div>'
+    + '<div class="qLine l1"></div><div class="qLine l2"></div>'
+    + '<div class="sparkRow"><div class="sparkBox spark"></div><span class="sparkCap" data-tip="近 48 小时已用量走势 · 本机定时采样；速率与触顶时间按最近样本估算">近 48 小时已用</span></div></div>';
+}
+function patchSection(el, b, i, l2html, sparkHtml, sparkKey) {
   if (!el) return;
-  var pct = el.querySelector(".qPct"), reset = el.querySelector(".qReset"),
+  var pct = remainPct(b), state = remainClass(pct), width = pct == null ? 0 : pct;
+  var pctEl = el.querySelector(".qPct"), reset = el.querySelector(".qReset"),
       bar = el.querySelector(".meter > i"), l1 = el.querySelector(".l1"),
-      l2 = el.querySelector(".l2"), sb = el.querySelector(".sparkBox");
+      l2 = el.querySelector(".l2"), sb = el.querySelector(".sparkBox"), cap = el.querySelector(".sparkCap");
   // 首次补丁：先渲染 0% 再放行过渡，让进度条有从零增长的首载动画（之后刷新为平滑过渡到新值）
   if (el.dataset.mInit !== "1" && bar) {
     el.dataset.mInit = "1";
@@ -311,21 +333,27 @@ function patchSection(el, b, l1html, l2html, sparkHtml, sparkKey) {
     void bar.offsetWidth;
     bar.style.transition = "";
   }
-  el.querySelector(".qLabel").textContent = b.label || b.show_name || "";
-  pct.textContent = b.percent + "%";
-  pct.style.color = lvColor(b.percent);
-  reset.hidden = !b.reset_at;
-  reset.textContent = "重置 " + (b.reset_at ? until(b.reset_at, true) + "后" : "—");
+  el.querySelector(".qLabel").childNodes[0].nodeValue = b.label || b.show_name || "";
+  pctEl.textContent = remainTxt(pct);
+  pctEl.className = "qPct" + state;
+  reset.textContent = quotaResetText(b);
+  reset.hidden = !reset.textContent;
   reset.className = "qReset" + (b.reset_at && b.reset_at - Math.floor(Date.now() / 1000) < 1800 ? " soon" : "");
-  if (bar.dataset.pct !== String(b.percent)) {
-    bar.style.width = b.percent + "%";
-    bar.dataset.pct = String(b.percent);
+  if (bar.dataset.pct !== String(width)) {
+    bar.style.width = width + "%";
+    bar.dataset.pct = String(width);
     bar.classList.remove("sweep"); void bar.offsetWidth; bar.classList.add("sweep"); // 刷新扫光
   }
-  bar.className = lvClass(b.percent) + (bar.classList.contains("sweep") ? " sweep" : "");
-  if (l1) patchElement(l1, l1html);
+  bar.style.background = state === " crit" ? "var(--bad)" : QUOTA_COLORS[i % QUOTA_COLORS.length];
+  if (l1) patchElement(l1, '剩余 <b>' + qNum(b.remaining) + "</b> / " + qNum(b.total) + quotaUnit(b));
   if (l2) patchElement(l2, l2html || "");
-  if (sb && built.spark[sparkKey] !== sparkHtml) { built.spark[sparkKey] = sparkHtml; patchElement(sb, sparkHtml); }
+  var spark = sparkHtml || "";
+  if (sb && built.spark[sparkKey] !== spark) {
+    built.spark[sparkKey] = spark;
+    patchElement(sb, spark);
+    if (cap) cap.textContent = spark ? "近 48 小时已用" : (l2html ? "走势采样中…" : "");
+    el.classList.toggle("noSpark", !spark && !l2html);
+  }
 }
 var usageLoading = false;
 async function load() {
@@ -350,19 +378,19 @@ async function load() {
         hero.innerHTML = '<section class="card hero" style="--delay:0ms">'
           + '<div class="heroHead"><span class="providerPill"><i></i>GLM Coding Plan</span>'
           + '<span class="levelPill" id="cpLevel"></span>'
-          + '<span class="heroStatus">付费编程套餐 · bigmodel.cn</span></div>'
+          + '<span class="heroStatus">剩余额度 · 付费编程套餐 · bigmodel.cn</span></div>'
           + '<div class="quotaWrap" id="heroWrap"></div></section>';
         built.hero = true;
         animateSwap(hero); /* 骨架→内容首次落位轻柔沉降 */
       }
       document.getElementById("cpLevel").textContent = esc(cp.level).toUpperCase();
       var wrap = document.getElementById("heroWrap");
-      if (wrap.children.length !== cp.limits.length) wrap.innerHTML = cp.limits.map(sectionHTML).join("");
+      // 列数决定卡片宽度上限（每列最宽 272px）：额度列不随面板无限拉宽，面板变窄时按列宽下限自动换行
+      wrap.parentElement.style.setProperty("--qcols", String(cp.limits.length));
+      if (wrap.children.length !== cp.limits.length) { wrap.innerHTML = cp.limits.map(sectionHTML).join(""); built.spark = {}; }
       cp.limits.forEach(function (b, i) {
-        patchSection(wrap.children[i], b,
-          "已用 <b>" + fmt(b.used) + "</b> / " + fmt(b.total) + '<span class="sep">·</span>剩余 <b>' + fmt(b.remaining) + "</b>",
-          etaParts(b, rates[b.id]),
-          sparkline(hist[b.id], lvColor(b.percent), b.id), b.id);
+        patchSection(wrap.children[i], b, i, etaParts(b, rates[b.id]),
+          sparkline(hist[b.id], QUOTA_COLORS[i % QUOTA_COLORS.length], b.id), b.id);
       });
     } else if (cp && cp.error) {
       if (built.heroErr !== cp.error) {
@@ -405,12 +433,8 @@ async function load() {
           : "有效期至 " + (p.ends_at ? new Date(p.ends_at * 1000).toLocaleString("zh-CN") : "长期") + " · 剩 " + until(p.ends_at);
         var buckets = d.buckets.filter(function (b) { return b.plan_id === p.plan_id; });
         var pw = card.querySelector(".pwrap");
-        if (pw.children.length !== buckets.length) pw.innerHTML = buckets.map(function (b) { return sectionHTML(b); }).join("");
-        buckets.forEach(function (b, bi) {
-          patchSection(pw.children[bi], b,
-            "已用 <b>" + fmtK(b.used) + "</b> / " + fmtK(b.total) + '<span class="sep">·</span>剩余 <b>' + fmtK(b.remaining) + "</b>（" + b.percent + "%）",
-            "", "", b.id);
-        });
+        if (pw.children.length !== buckets.length) pw.innerHTML = buckets.map(sectionHTML).join("");
+        buckets.forEach(function (b, bi) { patchSection(pw.children[bi], b, bi, "", "", b.id); });
       });
     }
   } catch (e) {
@@ -475,12 +499,12 @@ function startLive() {
       if (document.hidden || !state.sessionId) return;
       if (Date.now() - (state.contextAt || 0) >= liveInterval(2200)) loadContext(true);
       if (!liveBrowserAt || Date.now() - liveBrowserAt > liveInterval(4000)) { liveBrowserAt = Date.now(); loadBrowser(true); }
+      if (Date.now() - state.insightsAt >= INSIGHTS_ACTIVE_MS) probeChanges(); /* 仅会话集变化才重拉：新会话出现时同步会话下拉 */
     }, 2200);
   } else if (state.tab === "insights") {
     liveTimer = setInterval(function () {
       if (document.hidden) return;
-      if (Date.now() - state.insightsAt < liveInterval(6000)) return;
-      loadInsights(true);
+      probeChanges(); /* 变更驱动：新会话立即重拉，其它变化按节拍，无变化不请求 */
     }, 2000);
   } else if (state.tab === "agent") {
     liveTimer = setInterval(function () {
@@ -511,7 +535,7 @@ function switchTab(tab) {
   document.querySelectorAll(".tabpage").forEach(function (p) { p.hidden = p.id !== "tab-" + tab; });
   if (changed) animateSwap(document.getElementById("tab-" + tab));
   if (tab === "usage") refreshUsage();
-  if (tab === "insights") { ensureInsights(); startLive(); }
+  if (tab === "insights") { ensureInsights(); startLive(); probeChanges(); /* 缓存未过期时 ensureInsights 只重绘：这里按指纹补一次新鲜度 */ }
   if (tab === "context") { ensureContext(); startLive(); }
   if (tab === "agent") { ensureFleet(); startLive(); }
 }
@@ -600,14 +624,50 @@ async function loadInsights(silent) {
   try {
     var data = await callTool('get_insights', { range: range, ...(day ? { day } : {}) });
     if (ticket !== requestTickets.insights || range !== state.range || day !== state.day) return;
+    // 同一范围/日期下列表的增量用于「发现新会话」提示；切换筛选造成的差异不算
+    var knownIds = state.insights && state.insights.range === data.range && state.insights.day === data.day
+      ? new Set((state.insights.sessions || []).map(function (s) { return s.id; })) : new Set();
     state.insights = data; state.insightsAt = Date.now();
     state.sessions = data.sessions || [];
     invalidateDaySessions(); /* get_insights 刷新：当日会话集缓存整体失效，随后的 renderSessions 按需经 get_day_sessions 重建 */
     renderInsights(); fillSessionSelect(); renderSessions();
+    announceNewSessions(knownIds, state.sessions);
     if (!silent) animateSwap(document.getElementById('insKpis'));
     showErr('insErr', null);
   } catch (e) { if (ticket === requestTickets.insights) showErr('insErr', '洞察获取失败：' + e.message); }
   finally { if (ticket === requestTickets.insights) { inFlight.insights = false; setBusy('tab-insights', false); } }
+}
+/* ---------- 变更驱动刷新 ---------- */
+/* 洞察页不再按固定节拍拉全量：每 2s 查一次变更指纹（get_changes，<1ms）。会话集变化（新会话出现/删除/归档）立即重拉，
+   洞察页上的其它变化最快 INSIGHTS_ACTIVE_MS 一次，无变化不请求。服务端不支持指纹或探针出错时退回原节拍。 */
+var INSIGHTS_ACTIVE_MS = 6000, changeProbeBusy = false;
+function changeAction(change, base, tab, ageMs) {
+  if (!change?.sessions || !base?.sessions) return 'unsupported'; /* 任一侧没有指纹（旧服务端/异常响应）：走兜底节拍 */
+  if (change.sessions !== base.sessions) return 'reload';
+  if (tab === 'insights' && change.usage !== base.usage) return ageMs >= INSIGHTS_ACTIVE_MS ? 'reload' : null;
+  return null;
+}
+async function probeChanges() {
+  if (changeProbeBusy || inFlight.insights || !state.insights) return;
+  if (Date.now() - state.insightsAt < 2000) return; /* 刚拉过：给连发的新会话留最小间隔 */
+  changeProbeBusy = true;
+  try {
+    const action = changeAction(await callTool('get_changes'), state.insights.change, state.tab, Date.now() - state.insightsAt);
+    if (action !== 'unsupported') { if (action === 'reload' && !inFlight.insights && !document.hidden) loadInsights(true); return; }
+  } catch (e) { /* 探针失败：走兜底节拍 */ }
+  finally { changeProbeBusy = false; }
+  if (state.tab === 'insights' && !document.hidden && Date.now() - state.insightsAt >= liveInterval(INSIGHTS_ACTIVE_MS)) loadInsights(true);
+}
+// 列表里首次出现的主会话给一条提示（子代理会话不提示，避免刷屏）；被分页/筛选挡住时说明原因
+function announceNewSessions(known, sessions) {
+  if (!known.size || typeof toast !== 'function') return;
+  var fresh = sessions.filter(function (s) { return !s.parent_id && !known.has(s.id); });
+  if (!fresh.length) return;
+  var shown = {};
+  document.querySelectorAll('#insSessions [data-sid]').forEach(function (el) { shown[el.dataset.sid] = 1; });
+  var hidden = state.tab === 'insights' && fresh.some(function (s) { return !shown[s.id]; });
+  var title = String(fresh[0].title || '无标题会话');
+  toast('发现新会话「' + title.slice(0, 24) + (title.length > 24 ? '…' : '') + '」' + (fresh.length > 1 ? ' 等 ' + fresh.length + ' 个' : '') + (hidden ? ' · 不在当前页或被筛选隐藏' : ''));
 }
 function renderInsights() {
   var d = state.insights; if (!d) return;
@@ -1182,9 +1242,17 @@ function openRequestedView() {
   return true;
 }
 window.addEventListener('glm-open-target', openRequestedView);
-window.addEventListener("bridge-ready", async function () {
+// 内联脚本逐个解析执行，机器负载高时宿主的握手回复可能先到，且早于哪一段脚本不确定：
+// ① 早于本脚本：bridge-ready 发出时还没有监听者，事件丢失 → 启动时按 __bridgeReady 状态补启动；
+// ② 晚于本脚本但早于末尾的 persistence.js：restorePersistentViews 尚未定义 → 记为待处理，由 persistence.js 补发。
+var bridgeReadyPending = false;
+function onBridgeReady() {
   if (bootGuard) clearTimeout(bootGuard);
-  await Promise.all([restorePersistentViews(), keyStatus()]);
-  schedule(); panelReady = true;
-  if (!openRequestedView()) switchTab(state.tab);
-});
+  if (typeof restorePersistentViews !== "function") { bridgeReadyPending = true; return; }
+  return Promise.all([restorePersistentViews(), keyStatus()]).then(function () {
+    schedule(); panelReady = true;
+    if (!openRequestedView()) switchTab(state.tab);
+  });
+}
+window.addEventListener("bridge-ready", onBridgeReady);
+if (window.__bridgeReady) onBridgeReady();

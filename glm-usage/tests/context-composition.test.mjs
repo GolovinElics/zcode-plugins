@@ -67,6 +67,17 @@ test('MCP resource embeds all assets and every script parses', async () => {
   for (const script of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) new vm.Script(script[1]);
   assert(html.includes('get_context_item')); assert(html.includes('get_activity'));
 });
+test('会话信息卡默认展开：标题常显，不包进折叠面板', async () => {
+  const card = (await panelResource()).match(/<section class="card infoCard">([\s\S]*?)<\/section>/)[1];
+  assert(card.includes('<div class="lc-title"><span class="t">会话信息</span></div>'));
+  assert(card.includes('id="ctxInfo"')); assert(!card.includes('<details'));
+});
+test('用量页额度卡骨架为三列，旧的已用口径表头不再存在', async () => {
+  const html = await panelResource();
+  const hero = html.match(/<div id="hero">([\s\S]*?)<div class="cards" id="plans">/)[1];
+  assert.equal((hero.match(/class="quotaSection"/g) || []).length, 3);
+  assert(html.includes('剩余额度')); assert.doesNotMatch(html, /quotaHead|qMeta/);
+});
 
 test('marketplace, both manifests, MCP and UI report the same release version', async () => {
   const json = async file => JSON.parse(await readFile(new URL(file, import.meta.url), 'utf8'));

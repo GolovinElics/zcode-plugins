@@ -4,6 +4,10 @@
  * 同步只更新参考目录，应用必须显式点击。 */
 const pricing = { ticket: 0, data: null, editing: null, alt: {} };
 const PRICE_SRC = { builtin: '内置参考', litellm: 'LiteLLM', openrouter: 'OpenRouter', manual: '手动' };
+/* 首选推荐只认「同一模型」的条目（服务端 same_version：版本与档位都相同）。
+ * 跨版本/档位的条目（如新模型对上一代、flash 对基础版）只是参考：留在备选里，应用必须逐条确认，
+ * 「全部应用推荐」也不会碰它们——牌价在不同版本/档位之间可以差几倍。 */
+function pricePrimary(m) { return (m?.recs || []).find(r => r.same_version) || null; }
 
 async function openPricing() {
   hideTip();
@@ -34,12 +38,20 @@ async function refreshPricing() {
 }
 function priceChip(rec, extra) {
   const pc = rec.price_cny || [];
-  const cacheTip = pc[2] != null ? `\n缓存读 ¥${pc[2]}${pc[3] != null ? ' · 缓存写 ¥' + pc[3] : ''}` : '\n缓存价未收录（按输入价估算）';
-  return `<span class="priceChip${extra || ''}" data-tip="${esc(rec.name)} · ${PRICE_SRC[rec.source] || rec.source}${rec.tier === 2 ? ' · 官方线' : ' · 中转参考'} · 置信 ${rec.confidence}%${pc[2] != null ? ' · 含缓存价' : ''}${cacheTip}${rec.note ? '\n' + esc(rec.note) : ''}">¥${pc[0]} / ¥${pc[1]}</span>`;
+  // 缓存段有则显示、无则兜底（setPrices 新语义允许 [in,out,null,cw]：缓存读未配置而缓存写已配置）
+  const hasCache = pc[2] != null || pc[3] != null;
+  const cacheTip = pc[2] != null
+    ? `\n缓存读 ¥${pc[2]}${pc[3] != null ? ' · 缓存写 ¥' + pc[3] : ''}`
+    : (pc[3] != null ? `\n缓存写 ¥${pc[3]}（缓存读按输入价估算）` : '\n缓存价未收录（按输入价估算）');
+  // 与本地模型不是同一模型（版本或档位不同）的条目只是参考：不会被批量应用，应用前必须逐条确认
+  const kind = rec.same_version ? '' : ' · 跨版本/档位参考，请确认';
+  return `<span class="priceChip${extra || ''}${rec.same_version ? '' : ' ref'}" data-tip="${esc(rec.name)} · ${PRICE_SRC[rec.source] || rec.source}${rec.tier === 2 ? ' · 官方线' : ' · 中转参考'} · 置信 ${rec.confidence}%${kind}${hasCache ? ' · 含缓存价' : ''}${cacheTip}${rec.note ? '\n' + esc(rec.note) : ''}">¥${pc[0]} / ¥${pc[1]}</span>`;
 }
-// 价格数组的缓存段展示：如「缓存 ¥2」或「缓存 ¥0.3 / ¥3.75」；未配置返回空串
+// 价格数组的缓存段展示：「缓存 ¥2」（仅缓存读）、「缓存 ¥0.3 / ¥3.75」（读写都有）、
+// 「缓存写 ¥3.75」（仅缓存写，内部 null 占位形态 [in,out,null,cw]）；全未配置返回空串
 function cachePriceTxt(arr) {
-  if (!Array.isArray(arr) || arr[2] == null) return '';
+  if (!Array.isArray(arr) || (arr[2] == null && arr[3] == null)) return '';
+  if (arr[2] == null) return `缓存写 ¥${arr[3]}`; // 仅缓存写已配置（缓存读按输入价估算）
   return `缓存 ¥${arr[2]}${arr[3] != null ? ' / ¥' + arr[3] : ''}`;
 }
 function renderPricing() {
@@ -49,22 +61,25 @@ function renderPricing() {
   const srcBits = Object.entries(d.catalog?.sources || {}).map(([k, s]) => `${s.label || k} ${Number(s.count || 0).toLocaleString('zh-CN')} 条${s.at ? ' · ' + agoTs(s.at) : '（未同步）'}`);
   document.getElementById('priceSync').textContent = `目录：内置 ${d.catalog?.builtin || 0} 条 · ` + (srcBits.join(' · ') || '尚未同步外部目录');
   const models = d.local_models || [];
-  const unpricedWithRec = models.filter(m => !m.price && m.recs?.length);
+  const unpricedWithRec = models.filter(m => !m.price && pricePrimary(m));
   const applyAll = document.getElementById('priceApplyAll');
   applyAll.disabled = !unpricedWithRec.length;
   applyAll.textContent = unpricedWithRec.length ? `全部应用推荐（${unpricedWithRec.length}）` : '全部应用推荐';
   patchHTML('priceModels', models.map((m, i) => {
-    const rec = (m.recs || [])[0], altOpen = pricing.alt[i], editing = pricing.editing === i;
+    const rec = pricePrimary(m), refs = (m.recs || []).filter(r => r !== rec), altOpen = pricing.alt[i], editing = pricing.editing === i;
     const cacheUpdatable = m.price && m.price[2] == null && rec?.price_cny?.[2] != null; // 旧价缺缓存位而目录已收录
-    const rows = [`<div class="priceRow" data-key="${esc(m.norm)}">`,
+    // 现价是按别的模型条目应用来的（如旧版推荐把 glm-5.4 匹配到 glm-4.5 的价）：标出取自哪个条目，提示核实
+    const offModel = m.price && m.price_off_model;
+    const offTip = offModel ? `<span class="priceWarn" data-tip="这笔现价是按 ${m.meta.name} 的价应用来的，与 ${m.model} 不是同一版本/档位，费用估算可能偏差较大。请核实后手动定价，或移除后等待同版本价格收录">取自 ${esc(m.meta.name)}，非同一模型</span>` : '';
+    const rows = [`<div class="priceRow${offModel ? ' offModel' : ''}" data-key="${esc(m.norm)}">`,
       `<div class="prMain"><div class="prName">${esc(m.model)}${m.price ? '<span class="badge active">已计价</span>' : '<span class="badge">未计价</span>'}</div>`,
       `<div class="prUse muted">${m.calls ? m.calls.toLocaleString('zh-CN') + ' 次调用 · 输入 ' + cnum(m.in_t) + ' · 输出 ' + cnum(m.out_t) : '本地无调用记录（仅配置）'}</div></div>`,
-      `<div class="prCur">${m.price ? `<b>¥${m.price[0]} / ¥${m.price[1]}</b><span class="muted">每百万 tokens${cachePriceTxt(m.price) ? ' · ' + cachePriceTxt(m.price) : ' · 缓存按输入价'} · 来源 ${PRICE_SRC[m.meta?.source] || '手动'}${m.meta?.at ? ' · ' + agoTs(m.meta.at) : ''}</span>` : '<span class="muted">未配置价格</span>'}</div>`,
+      `<div class="prCur">${m.price ? `<b>¥${m.price[0]} / ¥${m.price[1]}</b><span class="muted">每百万 tokens${cachePriceTxt(m.price) ? ' · ' + cachePriceTxt(m.price) : ' · 缓存按输入价'} · 来源 ${PRICE_SRC[m.meta?.source] || '手动'}${m.meta?.at ? ' · ' + agoTs(m.meta.at) : ''}</span>${offTip}` : '<span class="muted">未配置价格</span>'}</div>`,
       `<div class="prRec">${rec
-        ? priceChip(rec) + `<button class="textButton" data-apply="${i}">应用</button>${m.recs.length > 1 ? `<button class="textButton" data-alt="${i}">${altOpen ? '收起' : '备选 ' + (m.recs.length - 1)}</button>` : ''}`
-        : '<span class="muted">目录中无匹配</span>'}</div>`,
+        ? priceChip(rec) + `<button class="textButton" data-apply="${i}">应用</button>${refs.length ? `<button class="textButton" data-alt="${i}">${altOpen ? '收起' : '备选 ' + refs.length}</button>` : ''}`
+        : (refs.length ? `<span class="muted">无同版本价格</span><button class="textButton" data-alt="${i}">${altOpen ? '收起参考' : '参考 ' + refs.length}</button>` : '<span class="muted">目录中无匹配</span>')}</div>`,
       `<div class="prOps"><button class="textButton" data-edit="${i}">${m.price ? '编辑' : '手动定价'}</button>${cacheUpdatable ? `<button class="textButton" data-cache="${i}" title="保留当前输入/输出价，仅补入目录收录的缓存读/写价">补缓存价</button>` : ''}${m.price ? `<button class="textButton" data-remove="${i}">移除</button>` : ''}</div>`,
-      altOpen && m.recs?.length > 1 ? `<div class="priceAlt">${m.recs.slice(1).map((r, j) => `<div class="priceAltRow">${priceChip(r)}<span class="muted">${esc(r.name)} · ${PRICE_SRC[r.source]}${r.tier === 2 ? ' · 官方线' : ' · 中转'}</span><button class="textButton" data-apply-alt="${i}:${j + 1}">应用</button></div>`).join('')}</div>` : '',
+      altOpen && refs.length ? `<div class="priceAlt">${refs.map((r) => `<div class="priceAltRow">${priceChip(r)}<span class="muted">${esc(r.name)} · ${PRICE_SRC[r.source]}${r.tier === 2 ? ' · 官方线' : ' · 中转'}</span><button class="textButton" data-apply-alt="${i}:${(m.recs || []).indexOf(r)}">应用</button></div>`).join('')}</div>` : '',
       editing ? `<div class="priceEdit"><input type="number" step="0.01" min="0" id="peIn" value="${m.price ? m.price[0] : rec?.price_cny[0] ?? ''}" placeholder="输入 ¥/百万"><input type="number" step="0.01" min="0" id="peOut" value="${m.price ? m.price[1] : rec?.price_cny[1] ?? ''}" placeholder="输出 ¥/百万"><input type="number" step="0.01" min="0" id="peCr" value="${m.price?.[2] ?? rec?.price_cny[2] ?? ''}" placeholder="缓存读（可选）"><input type="number" step="0.01" min="0" id="peCw" value="${m.price?.[3] ?? rec?.price_cny[3] ?? ''}" placeholder="缓存写（可选）"><button data-save="${i}">保存</button><button class="textButton" data-cancel="1">取消</button><span class="muted">口径：¥ 每百万 tokens · 缓存留空按输入价估算</span></div>` : '',
       `</div>`].join('');
     return rows;
@@ -145,7 +160,7 @@ function bootPricing() {
     const apply = e.target.closest('[data-apply]');
     if (apply) {
       const m = pricing.data.local_models[Number(apply.dataset.apply)];
-      const rec = m?.recs?.[0];
+      const rec = pricePrimary(m);
       if (rec) applyPrices({ [m.norm]: rec.price_cny }, { [m.norm]: { source: rec.source, at: Date.now(), name: rec.name } });
       return;
     }
@@ -158,9 +173,10 @@ function bootPricing() {
     }
     const cacheBtn = e.target.closest('[data-cache]');
     if (cacheBtn) { // 保留当前输入/输出价，仅补入目录缓存价（应用仍需显式点击，与「同步≠应用」口径一致）
-      const m = pricing.data.local_models[Number(cacheBtn.dataset.cache)], rec = m?.recs?.[0];
+      const m = pricing.data.local_models[Number(cacheBtn.dataset.cache)], rec = pricePrimary(m);
       if (m && rec) {
-        const arr = [m.price[0], m.price[1], rec.price_cny[2], rec.price_cny[3]].filter((v, j) => j < 2 || v != null);
+        // 直接发送原始 4 元组：服务端逐位校验并只裁剪尾部 null，本地过滤会把内部 null 前移造成缓存读/写错位
+        const arr = [m.price[0], m.price[1], rec.price_cny[2], rec.price_cny[3]];
         applyPrices({ [m.norm]: arr }, { [m.norm]: { ...(m.meta || {}), at: Date.now(), note: '补缓存价（输入/输出价不变）' } });
       }
       return;
@@ -170,15 +186,16 @@ function bootPricing() {
       const b = applySearch;
       const key = b.dataset.applySearch;
       const pc = JSON.parse(b.dataset.price || '[]');
-      // 目录参考价 [输入, 输出, 缓存读?, 缓存写?]；剔除空缓存位后落盘（[8,28,2,null] → [8,28,2]）
-      const arr = pc.length > 2 ? pc.slice(0, 2).concat(pc.slice(2).filter(v => v != null)) : pc;
-      applyPrices({ [key]: arr }, { [key]: { source: 'manual', at: Date.now(), note: '目录检索应用' } });
+      // 目录参考价 [输入, 输出, 缓存读?, 缓存写?]；直接发送原始 4 元组（服务端只裁剪尾部 null，
+      // 保留内部 null 占位，避免本地过滤把缓存写位移到缓存读位）
+      applyPrices({ [key]: pc }, { [key]: { source: 'manual', at: Date.now(), note: '目录检索应用' } });
       return;
     }
     if (e.target.closest('#priceApplyAll')) {
       const patch = {}, meta = {};
-      for (const m of pricing.data.local_models.filter(x => !x.price && x.recs?.length)) {
-        const rec = m.recs[0];
+      for (const m of pricing.data.local_models.filter(x => !x.price)) {
+        const rec = pricePrimary(m);
+        if (!rec) continue;
         patch[m.norm] = rec.price_cny;
         meta[m.norm] = { source: rec.source, at: Date.now(), name: rec.name };
       }

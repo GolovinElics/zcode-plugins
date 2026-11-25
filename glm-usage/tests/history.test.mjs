@@ -69,6 +69,28 @@ test('sampleSeconds 下限 10 秒且非数值回退 60', () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('appendHistory 新周期缺 id 时保留末条先前记录（合并而非覆盖）', () => {
+  const dir = freshDir();
+  const f = join(dir, 'history.json');
+  try {
+    const t0 = 5_000_000;
+    appendHistory(f, { 'cp:0': 100, 'sp:x': 50 }, { sampleSeconds: 60, now: t0 * 1000 });
+    // 下一周期 balance 失败只回传 cp:0、缺 sp:x——旧覆盖语义会把 sp:x 从末条抹掉（sparkline/rates 断档）
+    appendHistory(f, { 'cp:0': 120 }, { sampleSeconds: 60, now: (t0 + 10) * 1000 });
+    const h = readHistory(f);
+    assert.equal(h.length, 1, '同采样窗口内合并不新增采样点');
+    assert.equal(h[0].values['cp:0'], 120);
+    assert.equal(h[0].values['sp:x'], 50, '缺桶 id 保留旧值');
+    // 合并结果与末条完全一致 → 视为未变化，不写盘
+    const before = statSync(f);
+    assert.equal(appendHistory(f, { 'cp:0': 120, 'sp:x': 50 }, { sampleSeconds: 60, now: (t0 + 15) * 1000 }), false);
+    assert.equal(statSync(f).mtimeMs, before.mtimeMs, '合并后无变化不应重写文件');
+    // 跨采样间隔 → 正常新增
+    assert.equal(appendHistory(f, { 'cp:0': 130 }, { sampleSeconds: 60, now: (t0 + 61) * 1000 }), true);
+    assert.equal(readHistory(f).length, 2);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('strideCap 步长封顶：≤cap 原样返回，超限等距取样且首尾保留', () => {
   const small = [[1, 10], [2, 20], [3, 30]];
   assert.equal(strideCap(small, 180), small, '未超限应返回原数组引用');

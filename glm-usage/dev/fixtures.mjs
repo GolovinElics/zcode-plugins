@@ -2,6 +2,7 @@ import { categorizeEntry } from '../plugin/mcp/context-composition.mjs';
 
 // Entirely synthetic. No local conversations, credentials or paths are embedded.
 const demoTime = Date.now();
+const demoChange = { sessions: '6:0:1', usage: '0:0' };
 export async function fixtureCall(name, args = {}) {
   const now = demoTime;
   const day = i => new Date(now - i * 86400000).toLocaleDateString('en-CA');
@@ -45,8 +46,10 @@ export async function fixtureCall(name, args = {}) {
         daily7: Array.from({ length: 7 }, (_, i) => { const v = (i % 7 + 1) * 280000; return { day: day(6 - i), tokens: v, input_t: v * .96, output_t: v * .04, cache_read: v * .86, cache_write: v * .01, steps: 12 + i * 2, sessions: 2 + i % 4 }; }),
         heatmap: Array.from({ length: 84 }, (_, i) => ({ day: day(83 - i), tokens: i % 6 ? (i * 53791) % 2400000 : 0, steps: i % 36, sessions: i % 6 ? 1 + i % 5 : 0 })),
         skills: ['computer-use:computer-use', 'browser-use:control-browser', 'skill-creator', 'plugin-creator:plugin-creator', 'screenshot', 'playwright'].map((name, i) => ({ name, calls: 8 - i, last_at: now - i * 600000 })) };
+      data.change = demoChange; // 与 get_changes 恒等：演示数据不变，面板变更探针不会反复重拉
       break;
     }
+    case 'get_changes': data = demoChange; break;
     case 'get_session_context': data = { session: { ...sess, steps: steps.length, tokens: kpis.tokens, token_sums: kpis, timing: { ...kpis, gen_ms: kpis.model_ms - kpis.ttft_ms } }, stats: { user_msgs: 12, answers: 26, skills: 4, injects: 9, compacts: 1, overflows: 0, tool_calls: 321, tools: tools.map(t => ({ ...t, count: t.calls })), commands }, steps, steps_offset: 0, live, events: [
       { type: 'compact', ts: steps[38].ts, label: '上下文压缩', detail: '上下文经过压缩后继续执行。' },
       { type: 'error', ts: steps[27].ts, label: '请求失败', detail: '模型请求触发速率限制，重试后恢复。' },

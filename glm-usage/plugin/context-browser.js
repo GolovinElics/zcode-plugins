@@ -18,9 +18,11 @@ function renderCurrent() {
   const win = live.window || 0, used = live.total || 0, max = Math.max(win, used, 1), cats = live.cats || [];
   document.getElementById('ctxCurModel').textContent = live.model || '未知模型';
   document.getElementById('ctxCurN').textContent = (live.estimated ? '≈' : '') + cnum(used);
-  document.getElementById('ctxCurW').textContent = win ? `/ ${cnum(win)} tokens${live.window_source === "估算" ? " · 默认窗口估算" : ""}` : 'tokens · 窗口未知';
+  const estimatedWindow = live.window_source === "估算", wEl = document.getElementById('ctxCurW');
+  wEl.textContent = win ? `/ ${cnum(win)} tokens${estimatedWindow ? " · 估算窗口" : ""}` : 'tokens · 窗口未知';
+  if (win && estimatedWindow) wEl.setAttribute('data-tip', '模型窗口未收录，为估算值：不低于本机该模型已完成请求的最大输入'); else wEl.removeAttribute('data-tip');
   const pct = win ? used / win * 100 : null, p = document.getElementById('ctxCurPct');
-  p.textContent = pct == null ? '' : `${pct.toFixed(1)}% 已使用`; p.style.color = pct > 80 ? 'var(--bad)' : pct > 60 ? 'var(--mid)' : 'var(--fg)';
+  p.textContent = pct == null ? '' : `${estimatedWindow ? "≈" : ""}${pct.toFixed(1)}% 已使用`; p.style.color = pct > 80 ? 'var(--bad)' : pct > 60 ? 'var(--mid)' : 'var(--fg)';
   patchHTML('ctxCurBar', cats.filter(c => c.tokens > 0).map(c => `<button data-key="${c.key}" data-cat="${c.key}" data-pick-cat="${c.key}" aria-label="查看${esc(c.label)}，约${fmt(c.tokens)} tokens" style="width:${c.tokens / max * 100}%;background:${CAT_HEX[c.key]}" data-tip="${esc(c.label)} · ≈${fmt(c.tokens)} tokens · ${c.pct}%\n点击定位到上下文浏览器"></button>`).join('') + (win > used ? `<span class="reserve" style="width:${(win - used) / max * 100}%" data-tip="可用窗口 ${fmt(win - used)} tokens"></span>` : ''));
   patchHTML('ctxCurLegend', cats.map(c => `<button class="cl" data-key="${c.key}" data-cat="${c.key}" data-pick-cat="${c.key}" aria-pressed="${state.catPick === c.key}"><i style="background:${CAT_HEX[c.key]}"></i><span class="catName">${esc(c.label)}</span><b>≈${cnum(c.tokens)}</b><span>${c.pct}%</span></button>`).join(''));
   document.getElementById('estimateNote').textContent = live.estimated ? '暂无模型上报值 · 按字符与图片权重估算' : '输入总量来自模型上报 · 分类与条目按字符权重估算';

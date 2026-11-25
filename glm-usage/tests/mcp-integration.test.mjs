@@ -71,7 +71,10 @@ test('real MCP transport: recent 600 steps, all-time totals, family, browser and
     const activity = await client.call('get_activity', { session_id: 'sess_root', kind: 'commands' });
     assert.equal(activity.rows.length, 14); assert.equal(activity.rows[0].program, 'node'); assert(activity.rows[0].background);
     const insights = await client.call('get_insights', { range: '7d' });
-    assert.equal(insights.kpis.steps, 605); assert.equal(insights.sessions[0].context, 704);
+    assert.equal(insights.kpis.steps, 605); assert.equal(insights.sessions.find(s => s.id === 'sess_root').context, 704);
+    // 子会话没有任何请求记录：创建 10 秒后仍以「首个请求进行中」入列（此前要等首个请求结束才出现）
+    assert.equal(insights.sessions.find(s => s.id === 'sess_child').fresh, true);
+    assert.equal(insights.sessions.find(s => s.id === 'sess_root').fresh, false);
     assert.equal(!('session_ids' in insights.daily[0]), true);
     assert.equal(!('session_ids' in insights.heatmap[0]), true);
     assert.equal(insights.daily7.at(-1).day, insights.daily.at(-1).day);
@@ -127,6 +130,29 @@ test('real MCP transport: recent 600 steps, all-time totals, family, browser and
     const comparison=await client.call('get_context_browser',{session_id:'sess_root',compare:true});assert.equal(comparison.comparison.categories.length,7);
     const content=await client.call('get_context_item',{session_id:'sess_root',snapshot_key:selected.snapshot_key,item_id:item.id});assert.equal(content.content,'Test context');
     assert.equal((await client.call('get_context_browser',{session_id:'sess_root',step_id:'step_0604'})).match,'missing');
+    // 新会话放行：首个请求结束前还没有 model_usage 行（请求记录完成时才落库），列表先以 fresh=true 出现；
+    // 创建超过放行窗口且没有请求的会话不进列表；变更指纹随会话集与请求落库变化
+    const late = new DatabaseSync(join(root,'cli/db/db.sqlite'));
+    const c0 = await client.call('get_changes');
+    assert.match(c0.sessions,/^\d+:\d+:\d+$/); assert.match(c0.usage,/^\d+:\d+$/);
+    assert.deepEqual((await client.call('get_insights',{range:'7d'})).change,c0); // 数据静止时两次指纹一致
+    late.prepare('INSERT INTO session VALUES(?,?,?,?,?,?,?,?,?,?)').run('sess_fresh','刚开的会话','/workspace/b',null,null,now+1000,now+1000,null,null,null);
+    late.prepare('INSERT INTO session VALUES(?,?,?,?,?,?,?,?,?,?)').run('sess_stale_empty','很久以前开的空会话','/workspace/b',null,null,now-3*3600000,now-3*3600000,null,null,null);
+    const c1 = await client.call('get_changes');
+    assert.notEqual(c1.sessions,c0.sessions); assert.equal(c1.usage.split(':')[1],c0.usage.split(':')[1]); // 新会话只动会话段
+    const withFresh = await client.call('get_insights',{range:'7d'});
+    const fresh = withFresh.sessions.find(s=>s.id==='sess_fresh');
+    assert.equal(fresh.fresh,true); assert.equal(fresh.steps,0); assert.equal(fresh.tokens,0); assert.equal(fresh.model,null); assert.equal(fresh.title,'刚开的会话');
+    assert.equal(withFresh.sessions.some(s=>s.id==='sess_stale_empty'),false);
+    assert.equal(withFresh.current_id,'sess_fresh'); // 最近更新的主会话
+    assert.equal((await client.call('get_insights',{range:'7d',day:selectedDay})).sessions.some(s=>s.id==='sess_fresh'),false); // 往日筛选不带今天的会话
+    assert.equal((await client.call('get_session_context',{session_id:'sess_fresh'})).steps.length,0); // 首个请求进行中即可打开上下文页
+    late.prepare('INSERT INTO model_usage VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run('fresh-step','sess_fresh',now+2000,now+3000,'turn','glm-5','completed','chat',50,5,0,0,0,55,100,20,null,'stop',0);
+    late.close();
+    const c2 = await client.call('get_changes');
+    assert.equal(c2.sessions,c1.sessions); assert.notEqual(c2.usage,c1.usage); // 请求落库只动用量段
+    const after = (await client.call('get_insights',{range:'7d'})).sessions.find(s=>s.id==='sess_fresh');
+    assert.equal(after.fresh,false); assert.equal(after.steps,1); assert.equal(after.tokens,55);
     const resource = await client.request('resources/read', { uri: 'ui://glm-usage/panel.html' });
     assert(!resource.contents[0].text.includes('@inline:'));
   } finally { client.close(); rmSync(root, { recursive: true, force: true }); }

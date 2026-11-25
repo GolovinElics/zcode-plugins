@@ -14,7 +14,7 @@
   function sendInit() {
     tries++;
     send({ jsonrpc: "2.0", id: INIT_ID, method: "ui/initialize", params: {
-      appInfo: { name: "glm-usage-panel", title: "GLM 用量 · 上下文洞察", version: "2.9.1" },
+      appInfo: { name: "glm-usage-panel", title: "GLM 用量 · 上下文洞察", version: "2.10.0" },
       appCapabilities: {}, protocolVersion: "2026-01-26" } });
   }
   window.addEventListener("message", function (ev) {
@@ -32,6 +32,8 @@
     if (d.id === INIT_ID && d.result) {
       if (gotReply) return;
       gotReply = true;
+      /* 就绪同时记为状态：握手回复可能早于 app.js 执行，仅靠事件会在没有监听者时丢失 */
+      window.__bridgeReady = true;
       send({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
       window.dispatchEvent(new CustomEvent("bridge-ready"));
       return;

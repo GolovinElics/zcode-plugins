@@ -40,6 +40,8 @@ export function strideCap(pts, cap = 180) {
 
 // 追加一个采样点。未跨采样间隔时合并进末条样本；配额值没变就不写盘——
 // 面板轮询可低至 3s，避免值稳定期每个周期都重写文件。
+// 合并用 {...last.values, ...values} 而非整体覆盖：某凭据查询失败周期缺桶 ids 时，
+// 覆盖会把末条先前记录的 ids 抹掉（rates/sparkline 随之断档），合并则保留旧值。
 export function appendHistory(file, values, { sampleSeconds = 60, now = Date.now() } = {}) {
   const t = Math.floor(now / 1000);
   const minGap = Math.max(10, Number(sampleSeconds) || 60);
@@ -47,8 +49,9 @@ export function appendHistory(file, values, { sampleSeconds = 60, now = Date.now
   const last = h[h.length - 1];
   let changed = true;
   if (last && t - last.t < minGap) {
-    changed = JSON.stringify(last.values) !== JSON.stringify(values);
-    last.values = values;
+    const merged = { ...last.values, ...values };
+    changed = JSON.stringify(last.values) !== JSON.stringify(merged);
+    last.values = merged;
   } else h.push({ t, values });
   if (!changed) return false;
   const pruned = h.filter((x) => x.t >= t - HISTORY_WINDOW_SEC);

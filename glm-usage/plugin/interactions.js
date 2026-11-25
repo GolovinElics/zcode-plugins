@@ -82,7 +82,7 @@ function highlightDonut(target) {
   const row = key !== null ? wrap.querySelector(`button[data-slice="${key}"]`) : null;
   const center = wrap.querySelector('.lc-donut-center');
   if (center) {
-    center.querySelector('b').textContent = row?.dataset.value || center.dataset.value;
+    center.querySelector('b').textContent = row?.dataset.center || row?.dataset.value || center.dataset.value; // 环心只显示数值/时长，次数后缀不进环心
     center.querySelector('span').textContent = row?.dataset.label || center.dataset.label;
   }
 }

@@ -48,23 +48,44 @@ export function familyOf(tokens) {
   return null;
 }
 function weightOf(t) { return /^\d+$/.test(t) ? 3 : TIER_WORDS.has(t) ? 2 : 1; }
+const isVersionDigit = (t) => /^\d+$/.test(t);
 
 /* 匹配分（0~1）：家族（glm/deepseek/gpt/claude/…）不一致直接 0；
- * 版本号命中权重最高，flash/air/pro 等档位词次之；互为前缀给保底分。 */
+ * 版本号权重最高且按「位置」比较——从首位起连续相同的位数才计入（5.4 对 5.3 计一半，对 4.5 一位都不计），
+ * flash/air/pro 等档位词次之；版本完全相同、仅档位/变体词不同的两个键互为词元前缀时给保底分。 */
 export function matchScore(localKey, catalogKey) {
   const a = tokenize(normKey(localKey)), b = tokenize(normKey(catalogKey));
   if (!a.length || !b.length) return 0;
-  const ja = a.join("-"), jb = b.join("-");
-  if (ja === jb) return 1;
+  if (a.join("-") === b.join("-")) return 1;
   const fa = familyOf(a), fb = familyOf(b);
   if (!fa || !fb || fa !== fb) return 0;
+  const va = a.filter(isVersionDigit), vb = b.filter(isVersionDigit);
+  let shared = 0; // 版本号的公共前缀位数
+  while (shared < Math.min(va.length, vb.length) && va[shared] === vb[shared]) shared++;
+  // 版本数字不能按「出现过」计数：5.4 与 4.5 的数字集合完全相同，会把两代模型判成高置信匹配
+  const digitShare = shared / Math.max(va.length, vb.length, 1);
   const setB = new Set(b);
   let common = 0, wa = 0, wb = 0;
-  for (const t of a) { wa += weightOf(t); if (setB.has(t)) common += weightOf(t); }
+  for (const t of a) { const w = weightOf(t); wa += w; common += isVersionDigit(t) ? w * digitShare : (setB.has(t) ? w : 0); }
   for (const t of b) wb += weightOf(t);
   let score = wa + wb > 0 ? (2 * common) / (wa + wb) : 0;
-  if (ja.startsWith(jb) || jb.startsWith(ja)) score = Math.max(score, 0.8);
+  // 保底只给「同一版本、只是档位/变体词多少不同」的键：按词元而非字符串判断前缀（glm-5 不是 glm-50 的前缀）；
+  // 版本位数不同的（glm-5 对 glm-5.3-flash）不算——那正是跨版本，不该抬到高置信。
+  // 仅中性后缀不同的两个键（gpt-5.2-latest 对 gpt-5.2-preview）同样给保底
+  const sameVersion = shared === va.length && shared === vb.length;
+  const tokenPrefix = (x, y) => x.length <= y.length && x.every((t, i) => t === y[i]);
+  if ((sameVersion && (tokenPrefix(a, b) || tokenPrefix(b, a))) || sameModelVariant(localKey, catalogKey)) score = Math.max(score, 0.8);
   return Math.min(1, score);
+}
+/* 是否「同一模型」：去掉厂商前缀与中性后缀（latest/preview/exp 这类指向同一模型的滚动指针）后词元完全相同。
+ * 版本不同（5.4 对 5.3）或档位不同（flash 对基础版，两者牌价差一个量级）都只算参考——
+ * 推荐里标 same_version=false，不能作为首选被批量应用。曾经 5.4 被按 4.5 的价「高置信」推荐并批量应用
+ * （版本数字对调的误判），此后新模型不再被自动套用别的版本/档位的价格。 */
+const NEUTRAL_WORDS = new Set(["latest", "preview", "exp"]);
+export function sameModelVariant(localKey, catalogKey) {
+  const core = (k) => tokenize(normKey(k)).filter((t) => !NEUTRAL_WORDS.has(t)).join("-");
+  const c = core(localKey);
+  return !!c && c === core(catalogKey);
 }
 
 /* ---- 同步源归一（每条：{ in, out, cur:"USD", vendor, tier }；tier 2=官方/直连，1=中转参考） ---- */
@@ -157,7 +178,7 @@ export function recommendFor(localModel, catalog, usdCny, n = 3) {
     .filter((r) => r.score >= 0.5)
     .sort((a, b) => b.score - a.score || b.tier - a.tier || (prio[b.source] || 0) - (prio[a.source] || 0))
     .slice(0, n)
-    .map((r) => ({ key: r.key, name: r.name || r.key, source: r.source, vendor: r.vendor || "", tier: r.tier, cur: r.cur, in: r.in, out: r.out, cr: r.cr ?? null, cw: r.cw ?? null, note: r.note || "", price_cny: toCny(r, usdCny), confidence: Math.round(r.score * 100) }));
+    .map((r) => ({ key: r.key, name: r.name || r.key, source: r.source, vendor: r.vendor || "", tier: r.tier, cur: r.cur, in: r.in, out: r.out, cr: r.cr ?? null, cw: r.cw ?? null, note: r.note || "", price_cny: toCny(r, usdCny), confidence: Math.round(r.score * 100), same_version: sameModelVariant(norm, r.key) }));
 }
 /* 费用估算（¥）：prices = [输入, 输出, 缓存读?, 缓存写?]（¥/百万 tokens）。
  * inputT 含缓存 token，先扣除缓存部分再分段计价；未配置缓存价时该部分按输入价估算（缺官方价时保守，宁高勿漏）。 */

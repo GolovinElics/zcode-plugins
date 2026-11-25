@@ -91,7 +91,9 @@ export function readSnapshot(file, key) {
 
 export function matchSnapshots(rows, step, peers = [step]) {
   const sameTurn = rows.filter(r => r.turn && r.turn === step.turn_id);
-  const exact = sameTurn.filter(r => r.request && (r.request === step.id || r.request === step.logical_request_id && peers.filter(p => p.logical_request_id === r.request).length === 1));
+  // 括号明确优先级（不改行为）：request === step.id 直接精确命中；否则 request 为 step 的
+  // logical_request_id 且无并列兄弟共用同一 logical id（&& 优先于 ||，此处显式加括号）
+  const exact = sameTurn.filter(r => r.request && (r.request === step.id || (r.request === step.logical_request_id && peers.filter(p => p.logical_request_id === r.request).length === 1)));
   if (exact.length === 1) return { match: 'exact', rows: exact };
   const modelName = value => String(value || '').toLowerCase().split(/[/#]/).pop();
   const candidates = sameTurn.filter(r => !step.model_id || !r.model || modelName(step.model_id) === modelName(r.model));

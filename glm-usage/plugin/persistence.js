@@ -23,10 +23,19 @@ async function restorePersistentViews() {
     if(!Array.isArray(entries)) return;
     const pins=v=>Object.fromEntries(Object.entries(v&&typeof v==='object'?v:{}).filter(([k,x])=>['ctxTokensBody','ctxTimingBody','insTokensBody','insTimingBody'].includes(k)&&typeof x==='string'&&/^[\p{L} ()]+$/u.test(x)));
     const text=v=>typeof v==='string'?v.slice(0,1000):'';
+    const rowLimits=v=>{ // saveContextView 存了七类分类键的展示条数；仅接受已知分类键且 ≥80（与「再显示」步进起点一致），上限 2000 取整
+      const out={};
+      for(const [k,x] of Object.entries(v&&typeof v==='object'?v:{})){
+        if(!Object.hasOwn(CAT_HEX,k))continue;
+        const n=Math.floor(Number(x));
+        if(n>=80)out[k]=Math.min(2000,n);
+      }
+      return out;
+    };
     for(const entry of entries){
       if(!entry.key?.startsWith('session:') || !entry.value)continue;
       const v=entry.value;
-      contextViews.set(entry.key.slice(8),{title:text(v.title),dna:['tree','dna','map'].includes(v.dna)?v.dna:'tree',trendMode:v.trendMode==='delta'?'delta':'total',snapshot:v.snapshot==='prev'?'prev':'live',catPick:Object.hasOwn(CAT_HEX,v.catPick)?v.catPick:null,browserQuery:text(v.browserQuery),trendKey:text(v.trendKey)||null,stripFocus:text(v.stripFocus)||null,agentPick:text(v.agentPick)||null,dnaLimit:Math.min(2000,Math.max(160,Number(v.dnaLimit)||160)),rowLimits:{},expanded:Array.isArray(v.expanded)?v.expanded.filter(k=>Object.hasOwn(CAT_HEX,k)):[],pins:pins(v.pins)});
+      contextViews.set(entry.key.slice(8),{title:text(v.title),dna:['tree','dna','map'].includes(v.dna)?v.dna:'tree',trendMode:v.trendMode==='delta'?'delta':'total',snapshot:v.snapshot==='prev'?'prev':'live',catPick:Object.hasOwn(CAT_HEX,v.catPick)?v.catPick:null,browserQuery:text(v.browserQuery),trendKey:text(v.trendKey)||null,stripFocus:text(v.stripFocus)||null,agentPick:text(v.agentPick)||null,dnaLimit:Math.min(2000,Math.max(160,Number(v.dnaLimit)||160)),rowLimits:rowLimits(v.rowLimits),expanded:Array.isArray(v.expanded)?v.expanded.filter(k=>Object.hasOwn(CAT_HEX,k)):[],pins:pins(v.pins)});
     }
     const g=entries.find(e=>e.key==='global')?.value;
     if(g){
@@ -58,3 +67,5 @@ function flushPersistViews(){if(persistTimer){clearTimeout(persistTimer);persist
 addEventListener('pagehide',flushPersistViews);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)flushPersistViews();});
 for(const event of ['click','input','change','keydown'])document.addEventListener(event,persistViewsSoon);
+// app.js 的 bridge-ready 处理依赖本文件：握手回复先到时在那里记为待处理，脚本齐备后在这里补发
+if(typeof bridgeReadyPending!=='undefined'&&bridgeReadyPending){bridgeReadyPending=false;window.dispatchEvent(new CustomEvent('bridge-ready'));}

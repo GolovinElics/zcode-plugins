@@ -124,24 +124,32 @@
   .providerPill i { width:8px; height:8px; border-radius:3px; background:linear-gradient(135deg,var(--mid),var(--prim,#8b8680)); flex:none; }
   .levelPill { font-size:10.5px; font-weight:700; letter-spacing:1.2px; padding:2px 9px; border-radius:var(--radius-full); color:var(--sub); background:color-mix(in srgb,var(--fg) 7%,transparent); border:1px solid var(--bd); }
   .heroStatus { font-size:11.5px; color:var(--dim); margin-left:auto; white-space:nowrap; }
-  .quotaWrap { display:flex; flex-direction:column; gap:10px; }
-  .quotaSection { display:flex; flex-direction:column; gap:7px; padding:11px 12px 10px; border-radius:var(--radius-inner); border:1px solid color-mix(in srgb,var(--bd) 70%,transparent); background:color-mix(in srgb,var(--bg2) 55%,transparent); }
-  .quotaHead { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }
-  .qLabel { font-size:12px; font-weight:650; color:var(--sub); }
-  .qMeta { display:inline-flex; align-items:baseline; gap:6px; font-family:var(--mono); font-size:11.5px; font-variant-numeric:tabular-nums; flex-shrink:0; }
-  .qPct { font-weight:650; color:var(--fg); font-size:13px; }
-  .qReset { color:var(--dim); font-weight:400; }
-  .qReset::before { content:"·"; margin:0 3px; color:var(--faint); }
+  /* 额度列：auto-fit 网格，列宽下限 216px——面板变窄时列数随可用宽度回落（3 → 2 → 1），放不下的列换到下一行；
+     上限靠卡片宽度封顶（见下方 #hero .hero）。轨道上限必须写 1fr：Chromium 按「上限」推算能放几列，
+     写成固定值会让列在还有余量时提前换行 */
+  .quotaWrap { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,216px),1fr)); gap:10px 12px; }
+  .quotaSection { display:flex; flex-direction:column; gap:5px; min-width:0; padding:9px 12px; border-radius:var(--radius-inner); border:1px solid color-mix(in srgb,var(--bd) 70%,transparent); background:color-mix(in srgb,var(--bg2) 55%,transparent); }
+  .qLabel { display:flex; align-items:center; gap:5px; min-height:18px; font-size:12px; font-weight:650; color:var(--sub); }
+  .qInfo { display:inline-flex; align-items:center; justify-content:center; width:13px; height:13px; flex:none; border:1px solid var(--bd2); border-radius:50%; color:var(--dim); font:600 9px/1 var(--mono); cursor:help; }
+  /* 行高写死：骨架条可以比文字矮，但行框与数据期等高，加载时不跳版 */
+  .qHead { display:flex; align-items:baseline; min-width:0; min-height:25px; }
+  .qPct { flex:none; font-size:20px; line-height:1.15; font-weight:700; color:var(--fg); font-variant-numeric:tabular-nums; letter-spacing:-.2px; }
+  .qPct.low { color:var(--mid); } .qPct.crit { color:var(--bad); }
+  .qReset { min-width:0; color:var(--dim); font-family:var(--mono); font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .qReset::before { content:"·"; margin:0 6px; color:var(--faint); }
   .qReset.soon { color:var(--mid); font-weight:600; }
   .meter { height:6px; border-radius:var(--radius-full); background:color-mix(in srgb,var(--fg) 8%,transparent); overflow:hidden; }
-  .meter > i { display:block; height:100%; border-radius:var(--radius-full); transition:width 360ms var(--ease); }
+  .meter > i { display:block; height:100%; border-radius:var(--radius-full); background:var(--qc,var(--ok)); transition:width 360ms var(--ease); }
   .lv-ok { background:var(--ok); } .lv-mid { background:var(--mid); } .lv-bad { background:var(--bad); }
-  .qLine { font-family:var(--mono); font-size:11.5px; font-variant-numeric:tabular-nums; color:var(--dim); display:flex; flex-wrap:wrap; gap:2px 0; }
+  .qLine { font-family:var(--mono); font-size:11.5px; font-variant-numeric:tabular-nums; color:var(--dim); display:flex; flex-wrap:wrap; align-items:center; gap:2px 0; min-height:17px; }
   .qLine b { color:var(--sub); font-weight:600; }
   .qLine .sep { margin:0 6px; color:var(--faint); }
   .qLine .safe { color:var(--ok); }
   .qLine .danger { color:var(--bad); font-weight:600; }
-  .spark svg { width:100%; height:30px; overflow:visible; }
+  .sparkRow { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:8px; min-height:26px; margin-top:auto; }
+  .sparkRow .sparkCap { margin-top:0; white-space:nowrap; }
+  .quotaSection.noSpark .sparkRow { display:none; }
+  .spark svg { width:100%; height:26px; overflow:visible; display:block; }
   .spark .base { stroke:color-mix(in srgb,var(--fg) 7%,transparent); stroke-width:1; }
   .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:12px; }
   .plan h3 { font-size:13px; font-weight:650; display:flex; align-items:center; gap:7px; flex-wrap:wrap; margin-bottom:1px; }
@@ -459,7 +467,7 @@ button:focus-visible, [tabindex]:focus-visible, input:focus-visible, summary:foc
 .kpi .ks { font:10.5px/1.7 inherit; color:var(--dim); }
 .donutWrap { gap:10px; }
 .legendGrid { position:relative; gap:5px 38px; grid-template-columns:repeat(2,minmax(0,1fr)); }
-.legendGrid::after { content:""; position:absolute; top:5px; bottom:5px; left:calc(50% - .5px); width:1px; background:var(--bd); }
+.legendGrid::after { content:""; position:absolute; top:5px; bottom:5px; left:calc(50% - .5px); width:1px; background:var(--bd); pointer-events:none; } /* 中线不可拦截指针：否则每行正中留下一条悬浮死区 */
 .lgRow { border:0; background:transparent; text-align:left; padding:4px 5px; margin:0 -4px; line-height:1.25; border-radius:5px; grid-template-columns:10px minmax(0,auto) auto 1fr; }
 .lgRow .n { color:var(--fg); font-weight:600; }
 .lgRow .v { grid-column:auto; font:11px/1.3 var(--mono); color:var(--dim); text-align:right; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
@@ -679,6 +687,7 @@ button:focus-visible, [tabindex]:focus-visible, input:focus-visible, summary:foc
   .ovQuad { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .sessGrid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .legendGrid { grid-template-columns:1fr; }
+  .legendGrid::after { display:none; } /* 单列图例没有左右两栏，中线会横穿每行中间 */
   .ctxTop { grid-template-columns:minmax(0,2fr) minmax(0,1fr); }
   .catLegend { grid-template-columns:1fr; }
 }
@@ -695,6 +704,7 @@ button:focus-visible, [tabindex]:focus-visible, input:focus-visible, summary:foc
   .ovMid { grid-template-columns:minmax(0,1fr); }
   .ovMid .card { min-height:145px; }
   .legendGrid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .legendGrid::after { display:block; }
   .catLegend { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .sCard .sPill { max-width:125px; }
   .ctxHead > span:last-child { width:100%; }
@@ -818,21 +828,19 @@ dialog .toast { position:sticky; bottom:0; left:auto; transform:none; align-self
 @media(max-width:460px) { .usageDetails .metrics { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 
 /* Compact quota overview: align the paid windows and avoid empty free-plan lanes. */
-#hero .hero { padding:12px 14px; margin-bottom:12px; }
+/* 卡片宽度上限 = 列数 × 列宽上限 272 + 列间距 + 内边距与边框（30px），由 app.js 按额度列数写入 --qcols：
+   额度列不随面板无限拉宽，每列最宽 272px */
+#hero .hero { padding:12px 14px; margin-bottom:12px; max-width:calc(var(--qcols,3) * 272px + (var(--qcols,3) - 1) * 12px + 30px); }
 #hero .heroHead { margin-bottom:10px; }
-#heroWrap { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
-#heroWrap .quotaSection { min-width:0; padding:10px 12px; gap:6px; }
-#heroWrap .quotaHead { flex-wrap:wrap; }
-#heroWrap .sparkBox { margin-top:auto; }
+#heroWrap .quotaSection { min-width:0; padding:9px 12px; }
 #plans { align-items:start; }
 #plans .plan { padding:11px 14px; }
 #plans .life { margin-bottom:8px; font-size:10.5px; }
 #plans .pwrap { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr)); gap:8px; }
-#plans .quotaSection { min-width:0; padding:8px 10px; gap:6px; border-radius:7px; }
-#plans .quotaHead { flex-wrap:wrap; gap:4px 8px; }
+#plans .quotaSection { min-width:0; padding:8px 10px; gap:5px; border-radius:7px; }
 #plans .qLine { font-size:10.5px; }
-#plans .l2:empty, #plans .sparkBox:empty { display:none; }
-@media(max-width:900px) { #heroWrap { grid-template-columns:minmax(0,1fr); } }
+#plans .l2:empty { display:none; }
+#plans .empty { padding:4px 2px 12px; text-align:left; font-size:11.5px; }
 
 /* Interaction parity: transient preview and persistent selection have distinct states. */
 .segArc { animation:donutReveal .4s var(--ease) both; animation-delay:calc(var(--i) * 35ms); }
@@ -1029,6 +1037,11 @@ dialog .toast { position:sticky; bottom:0; left:auto; transform:none; align-self
 .prCur .muted, .prRec .muted { display:block; font-size:10px; margin-top:2px; }
 .prRec { display:flex; align-items:center; gap:4px; flex-wrap:wrap; }
 .priceChip { font:600 11px var(--mono); font-variant-numeric:tabular-nums; padding:2px 8px; border-radius:6px; border:1px solid color-mix(in srgb,var(--acc) 40%,transparent); background:color-mix(in srgb,var(--acc) 10%,transparent); color:var(--fg); cursor:default; }
+/* 参考价（跨版本/档位，不是同一模型）：虚线弱化，与首选推荐区分 */
+.priceChip.ref { border-style:dashed; border-color:var(--bd2); background:color-mix(in srgb,var(--fg) 4%,transparent); color:var(--sub); }
+/* 现价取自别的模型条目：行首提示条 + 来源说明 */
+.priceRow.offModel { box-shadow:inset 2px 0 0 var(--mid); }
+.priceWarn { display:block; margin-top:2px; font-size:10px; color:var(--mid); cursor:help; }
 .priceOps { display:flex; gap:2px; }
 .priceAlt { padding:4px 2px 8px; }
 .priceAltRow { display:flex; align-items:center; gap:8px; padding:3px 4px; border-radius:6px; flex-wrap:wrap; }
