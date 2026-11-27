@@ -74,12 +74,8 @@ var SK = (function () {
         + '<div class="quotaWrap" id="heroWrap">' + quota(1, true) + quota(5, true) + quota(9, true) + "</div></section>";
     },
     plans: function () {
-      function card(i) {
-        return '<section class="card plan"><h3>' + b("40%", "14px", i) + b("52px", "16px", i) + "</h3>"
-          + '<div class="life">' + b("56%", "11px", i) + "</div>"
-          + '<div class="pwrap">' + quota(i, false) + "</div></section>";
-      }
-      return card(0) + card(3);
+      /* 与「无其他生效套餐」空态同量级：套餐卡数量因人而异，骨架按最小形态铺，加载不跳版 */
+      return '<span class="skel skelBlock" style="height:28px;border-radius:10px"></span>';
     },
     kpis: function () {
       return [0, 1, 2, 3, 4, 5].map(function (i) {
@@ -278,6 +274,8 @@ function sparkline(pts, color, key) {
     + '<path d="' + line + '" fill="none" stroke="' + color + '" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>';
 }
 function etaParts(b, rate){
+  if (b.total - b.used <= 0) return '速率 <b>' + fmt(Math.round(rate?.per_hour || 0)) + "/时</b>"
+    + '<span class="sep">·</span>预计触顶 <b class="danger">已触顶，等待重置</b>'; // 超量/触顶：不算负时长
   if (!rate) return '速率 <b>采样中…</b><span class="sep">·</span>预计触顶 —';
   var eta = b.total > 0 ? (b.total - b.used) / rate.per_hour : 0;
   var toReset = b.reset_at ? (b.reset_at - Math.floor(Date.now()/1000)) : Infinity;

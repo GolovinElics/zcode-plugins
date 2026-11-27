@@ -174,12 +174,125 @@ async function fetchCodingPlan() {
   return { level: json.data?.level || "unknown", limits };
 }
 
+/* ZCode 按「提供方家族」分账号：balance 只返回凭据所属账号的记录（bigmodel 侧套餐在 zai 凭据下不可见），
+ * 因此逐个 zai/bigmodel 家族凭据查询后按 id 合并（与 plugin/mcp/server.mjs 同口径）。 */
+function loadProviderApiKeys() {
+  const out = [];
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(HOME, ".zcode/v2/config.json"), "utf8"));
+    for (const [id, p] of Object.entries(cfg.provider || {})) {
+      if (!/bigmodel|zai/i.test(id)) continue; // 非 zai/bigmodel 家族凭据不外送
+      const key = String(p?.options?.apiKey || "").trim();
+      if (!key || p?.enabled === false) continue;
+      out.push({ id, auth: /^Bearer\s/i.test(key) ? key : "Bearer " + key });
+    }
+  } catch { /* 配置缺失时仅用 zcodejwttoken */ }
+  return out;
+}
+
 async function fetchBalance() {
   const deviceMid = loadDeviceMid();
   const url = `https://zcode.z.ai/api/v1/zcode-plan/billing/balance?app_version=${APP_VERSION}&device_mid=${encodeURIComponent(deviceMid)}`;
-  const json = await httpsGetJson(url, { Authorization: "Bearer " + loadToken() });
-  if (json.code !== 0) throw new Error(`接口返回 code=${json.code} ${json.msg || ""}`);
-  return json.data || {};
+  const attempts = loadProviderApiKeys();
+  try { attempts.push({ id: "oauth:active_provider", auth: "Bearer " + loadToken() }); }
+  catch (e) { if (!attempts.length) throw e; }
+  const plans = [], balances = [], seen = new Set();
+  let serverTime = 0, lastError = null, okCount = 0;
+  for (const a of attempts) {
+    let json;
+    try { json = await httpsGetJson(url, { Authorization: a.auth }); }
+    catch (e) { lastError = e; continue; }
+    if (json.code !== 0) { lastError = new Error(`接口返回 code=${json.code} ${json.msg || ""}`); continue; }
+    okCount++;
+    const data = json.data || {};
+    if (typeof data.server_time === "number") serverTime = Math.max(serverTime, data.server_time);
+    for (const p of data.plans || []) {
+      const k = "p:" + (p.user_plan_id || p.plan_id || p.name);
+      if (!seen.has(k)) { seen.add(k); plans.push(p); }
+    }
+    for (const b of data.balances || []) {
+      const k = "b:" + b.plan_id + "/" + b.show_name;
+      if (!seen.has(k)) { seen.add(k); balances.push(b); }
+    }
+  }
+  if (!okCount && lastError) throw lastError;
+  return { server_time: serverTime || Math.floor(Date.now() / 1000), plans, balances };
+}
+
+/* ZCode MCP 额度（官方「剩余额度」卡第三列）：GET zcode.z.ai/api/v1/mcp/usage，
+ * Authorization = 账号 JWT，X-Bigmodel-Authorization = 同家族编程套餐凭据，Bigmodel-Target-Type = PERSONAL。
+ * 身份与套餐凭据必须同属一侧账号，逐个组合尝试、命中后记住组合（10 分钟内每次刷新只发一次请求）。 */
+const MCP_USAGE_URL = "https://zcode.z.ai/api/v1/mcp/usage";
+const MCP_STRATEGY_OK_MS = 10 * 60 * 1000, MCP_AUTH_FAIL_MS = 60 * 1000, MCP_NET_FAIL_MS = 10 * 1000, MCP_TIMEOUT_MS = 4000;
+let _mcpStrategy = null, _mcpFailMemo = null;
+
+function parseMcpUsage(json) {
+  const d = json && json.data;
+  if (!json || json.code !== 0 || !d || !d.total_usage) return null;
+  const limit = Math.max(0, Number(d.total_usage.limit) || 0);
+  if (limit <= 0) return null;
+  const remaining = Math.min(Math.max(0, Number(d.total_usage.remaining) || 0), limit);
+  const next = Number(d.next_refresh_at);
+  return {
+    id: "cp:mcp", label: "ZCode MCP", total: limit, used: Math.max(0, Number(d.total_usage.used) || 0), remaining,
+    percent: Math.max(0, Math.min(100, 100 - remaining / limit * 100)),
+    reset_at: Number.isFinite(next) && next > 0 ? Math.floor(next) : null,
+  };
+}
+function loadOAuthAccessToken(family) {
+  try {
+    const cred = JSON.parse(fs.readFileSync(CRED_FILE, "utf8"));
+    const linked = family === "bigmodel" ? JSON.parse(decryptV1(cred["oauth:linked_bigmodel"] || "null")) : null;
+    return String(linked?.accessToken || decryptV1(cred[`oauth:${family}:access_token`] || "")).trim() || null;
+  } catch { return null; }
+}
+function mcpHeaders(identityAuth, planAuth) {
+  return { Authorization: identityAuth, "X-Bigmodel-Authorization": planAuth, "Bigmodel-Target-Type": "PERSONAL" };
+}
+function mcpCandidates() {
+  const identities = loadProviderApiKeys();
+  try { identities.push({ id: "oauth:active_provider", auth: "Bearer " + loadToken() }); } catch { /* 未登录 z.ai 账号 */ }
+  const planTokens = [];
+  for (const family of ["bigmodel", "zai"]) {
+    const token = loadOAuthAccessToken(family);
+    if (token && !planTokens.includes(token)) planTokens.push(token);
+  }
+  const out = [];
+  for (const a of identities) {
+    out.push({ identity: a.id, plan: "self", headers: mcpHeaders(a.auth, a.auth) });
+    planTokens.forEach((token, i) => { if (a.auth !== "Bearer " + token) out.push({ identity: a.id, plan: "oauth:" + i, headers: mcpHeaders(a.auth, "Bearer " + token) }); });
+  }
+  return out;
+}
+function withTimeout(promise, ms) {
+  let timer;
+  const guard = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("ZCode MCP 额度请求超时")), ms); });
+  return Promise.race([promise, guard]).finally(() => clearTimeout(timer));
+}
+async function fetchMcpQuota({ candidates = mcpCandidates, now = Date.now } = {}) {
+  if (_mcpFailMemo && now() - _mcpFailMemo.at < _mcpFailMemo.ms) return null;
+  const list = candidates();
+  const ordered = [];
+  if (_mcpStrategy && now() - _mcpStrategy.at < MCP_STRATEGY_OK_MS) {
+    const hit = list.find((c) => c.identity === _mcpStrategy.identity && c.plan === _mcpStrategy.plan);
+    if (hit) ordered.push(hit);
+  }
+  for (const c of list) if (!ordered.includes(c)) ordered.push(c);
+  let networkFailed = false;
+  for (const c of ordered) {
+    let json;
+    try { json = await withTimeout(httpsGetJson(MCP_USAGE_URL, c.headers), MCP_TIMEOUT_MS); }
+    catch { networkFailed = true; break; } // 超时/断网：其余组合同样发不出去，直接退避
+    const limit = parseMcpUsage(json);
+    if (limit) {
+      _mcpStrategy = { at: now(), identity: c.identity, plan: c.plan };
+      _mcpFailMemo = null;
+      return limit;
+    }
+    if (c === ordered[0] && _mcpStrategy) _mcpStrategy = null; // 原组合失效（如凭据轮换）：本轮继续试其余组合
+  }
+  _mcpFailMemo = { at: now(), ms: networkFailed ? MCP_NET_FAIL_MS : MCP_AUTH_FAIL_MS };
+  return null;
 }
 
 /* ---------- 官方使用详情（token-usage/usage-detail，模型+工具） ---------- */
@@ -444,35 +557,41 @@ const HTML = `<!doctype html>
   .card { position:relative; background:var(--card); border:1px solid var(--bd); border-radius:var(--radius-card); padding:16px; transition:border-color 160ms var(--ease), transform 160ms var(--ease); }
   @media (hover:hover) and (pointer:fine) { .card:hover { border-color:var(--bd2); } }
 
-  /* ---------- Hero：Coding Plan ---------- */
-  .hero { padding:18px 18px 16px; margin-bottom:14px; box-shadow:var(--glow); }
+  /* ---------- Hero：Coding Plan（剩余口径三列，卡片按列数封顶，窄时依次换行） ---------- */
+  .hero { padding:18px 18px 16px; margin-bottom:14px; box-shadow:var(--glow); max-width:calc(var(--qcols,3) * 272px + (var(--qcols,3) - 1) * 12px + 30px); }
   .heroHead { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
   .providerPill { display:inline-flex; align-items:center; gap:7px; padding:4px 12px; border-radius:12px; background:color-mix(in srgb,var(--fg) 6%,transparent); border:1px solid var(--bd); font-size:12.5px; font-weight:650; }
   .providerPill i { width:8px; height:8px; border-radius:3px; background:linear-gradient(135deg,var(--mid),var(--prim)); flex:none; }
   .levelPill { font-size:10.5px; font-weight:700; letter-spacing:1.2px; padding:2px 9px; border-radius:var(--radius-full); color:var(--prim2); background:color-mix(in srgb,var(--fg) 7%,transparent); border:1px solid var(--bd); }
   .heroStatus { font-size:11.5px; color:var(--dim); margin-left:auto; white-space:nowrap; }
-  .quotaWrap { display:flex; flex-direction:column; gap:10px; }
+  /* 额度列：auto-fit 网格，列宽下限 216px；轨道上限写 1fr（Chromium 按「上限」推算能放几列），封顶交给卡片 max-width */
+  .quotaWrap { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,216px),1fr)); gap:10px 12px; }
 
   /* 配额区（CPAMC quotaSection：10px 圆角 / 70% 边 / 55% 底） */
-  .quotaSection { display:flex; flex-direction:column; gap:7px; padding:11px 12px 10px; border-radius:var(--radius-inner); border:1px solid color-mix(in srgb,var(--bd) 70%,transparent); background:color-mix(in srgb,var(--bg2) 55%,transparent); }
-  .quotaHead { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }
-  .qLabel { font-size:12px; font-weight:650; color:var(--sub); }
-  .qMeta { display:inline-flex; align-items:baseline; gap:6px; font-family:var(--mono); font-size:11.5px; font-variant-numeric:tabular-nums; flex-shrink:0; }
-  .qPct { font-weight:650; color:var(--fg); font-size:13px; }
-  .qReset { color:var(--dim); font-weight:400; }
-  .qReset::before { content:"·"; margin:0 3px; color:var(--faint); }
+  .quotaSection { display:flex; flex-direction:column; gap:5px; min-width:0; padding:9px 12px; border-radius:var(--radius-inner); border:1px solid color-mix(in srgb,var(--bd) 70%,transparent); background:color-mix(in srgb,var(--bg2) 55%,transparent); }
+  .qLabel { display:flex; align-items:center; gap:5px; min-height:18px; font-size:12px; font-weight:650; color:var(--sub); }
+  .qInfo { display:inline-flex; align-items:center; justify-content:center; width:13px; height:13px; flex:none; border:1px solid var(--bd2); border-radius:50%; color:var(--dim); font:600 9px/1 var(--mono); cursor:help; }
+  /* 行高写死：骨架条可以比文字矮，但行框与数据期等高，加载时不跳版 */
+  .qHead { display:flex; align-items:baseline; min-width:0; min-height:25px; }
+  .qPct { flex:none; font-size:20px; line-height:1.15; font-weight:700; color:var(--fg); font-variant-numeric:tabular-nums; letter-spacing:-.2px; }
+  .qPct.low { color:var(--mid); } .qPct.crit { color:var(--bad); }
+  .qReset { min-width:0; color:var(--dim); font-family:var(--mono); font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .qReset::before { content:"·"; margin:0 6px; color:var(--faint); }
   .qReset.soon { color:var(--mid); font-weight:600; }
 
-  /* 计量条（Meter 风 6px 轨道 / 语义色） */
+  /* 计量条（Meter 风 6px 轨道 / 列身份色，低量转告警色） */
   .meter { height:6px; border-radius:var(--radius-full); background:color-mix(in srgb,var(--fg) 8%,transparent); overflow:hidden; }
-  .meter > i { display:block; height:100%; border-radius:var(--radius-full); transition:width 360ms var(--ease); }
+  .meter > i { display:block; height:100%; border-radius:var(--radius-full); background:var(--qc,var(--ok)); transition:width 360ms var(--ease); }
   .lv-ok { background:var(--ok); } .lv-mid { background:var(--mid); } .lv-bad { background:var(--bad); }
 
-  .qLine { font-family:var(--mono); font-size:11.5px; font-variant-numeric:tabular-nums; color:var(--dim); display:flex; flex-wrap:wrap; gap:2px 0; }
+  .qLine { font-family:var(--mono); font-size:11.5px; font-variant-numeric:tabular-nums; color:var(--dim); display:flex; flex-wrap:wrap; align-items:center; gap:2px 0; min-height:17px; }
   .qLine b { color:var(--sub); font-weight:600; }
   .qLine .sep { margin:0 6px; color:var(--faint); }
   .qLine .safe { color:var(--ok); }
   .qLine .danger { color:var(--bad); font-weight:600; }
+  .sparkRow { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:8px; min-height:26px; margin-top:auto; }
+  .sparkRow .sparkCap { margin-top:0; white-space:nowrap; }
+  .quotaSection.noSpark .sparkRow { display:none; }
 
   .spark { margin-top:2px; }
   .spark svg { width:100%; height:26px; display:block; }
@@ -609,8 +728,23 @@ var until = function(sec, short){
   return (dd ? dd + " 天 " : "") + hh + " 小时 " + mm + " 分";
 };
 var esc = function(s){ return String(s).replace(/[&<>"]/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]; }); };
-var lvClass = function(p){ return p >= 90 ? "lv-bad" : p >= 70 ? "lv-mid" : "lv-ok"; };
-var lvColor = function(p){ return p >= 90 ? "var(--bad)" : p >= 70 ? "var(--mid)" : "var(--ok)"; };
+
+/* 额度列按「剩余」口径展示（对齐官方「剩余额度」卡，与插件面板同逻辑） */
+var QUOTA_COLORS = ["var(--acc)", "var(--ok)", "var(--c-schema,#f59e0b)"];
+function remainPct(b) { return b && b.total > 0 ? Math.max(0, Math.min(100, (Number(b.remaining) || 0) / b.total * 100)) : null; }
+/* 剩余读数向下取整（≥10% 取整、<10% 保留一位小数）：99.6% 不四舍五入成 100%，剩余量宁可少报不多报 */
+function remainTxt(p) { return p == null ? "—" : (p >= 10 ? String(Math.floor(p)) : (Math.floor(p * 10) / 10).toFixed(1)) + "%"; }
+function remainClass(p) { return p == null ? "" : p <= 10 ? " crit" : p <= 30 ? " low" : ""; }
+function quotaUnit(b) { return b && b.id === "cp:mcp" ? " 次" : ""; }
+function qNum(n) { return n >= 1e6 ? fmtK(n) : fmt(n); }
+/* 重置时间：20 小时内给倒计时（5 小时窗口看剩余多久更直观），更远给日期（每周 / 每日额度） */
+function quotaResetText(b) {
+  if (!b || !b.reset_at) return "";
+  var left = b.reset_at - Math.floor(Date.now() / 1000);
+  if (left <= 0) return "即将重置";
+  if (left > 20 * 3600) { var d = new Date(b.reset_at * 1000); return (d.getMonth() + 1) + "月" + d.getDate() + "日重置"; }
+  return (left >= 3600 ? Math.floor(left / 3600) + " 时 " : "") + Math.floor(left % 3600 / 60) + " 分后重置";
+}
 
 function applyTheme(t){
   document.documentElement.setAttribute("data-theme", t);
@@ -652,7 +786,7 @@ function monotonePath(xy) {
   return out;
 }
 function sparkline(pts, color) {
-  if (!pts || pts.length < 2) return '<div class="sparkCap"><span>走势将随采样积累显示（本机定时记录已用量）</span></div>';
+  if (!pts || pts.length < 2) return ""; // 采样不足时留空：说明文字由所在列的标题行承担
   var W = 224, H = 26, pad = 3, pp = downsample(pts, 90);
   var vs = pp.map(function(p){ return p[1]; });
   var t0 = pp[0][0], t1 = pp[pp.length - 1][0], v0 = Math.min.apply(null, vs), v1 = Math.max.apply(null, vs);
@@ -668,45 +802,70 @@ function sparkline(pts, color) {
     + '<stop offset="0" stop-color="' + color + '" stop-opacity=".22"/><stop offset="1" stop-color="' + color + '" stop-opacity="0"/>'
     + '</linearGradient></defs>'
     + '<path d="' + area + '" fill="url(#' + gid + ')"/>'
-    + '<path d="' + line + '" fill="none" stroke="' + color + '" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>'
-    + '<div class="sparkCap"><span>近 48 小时已用 · 本机采样</span><span>' + pp.length + ' 点</span></div>';
+    + '<path d="' + line + '" fill="none" stroke="' + color + '" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>';
 }
 
 function etaParts(b, rate){
+  if (b.total - b.used <= 0) return '速率 <b>' + fmt(Math.round(rate?.per_hour || 0)) + "/时</b>"
+    + '<span class="sep">·</span>预计触顶 <b class="danger">已触顶，等待重置</b>'; // 超量/触顶：不算负时长
   if (!rate) return '速率 <b>采样中…</b><span class="sep">·</span>预计触顶 —';
-  var eta = b.total > 0 ? (b.total - b.used) / rate.per_hour : 0;
+  var eta = (b.total - b.used) / rate.per_hour;
   var toReset = b.reset_at ? (b.reset_at - Math.floor(Date.now()/1000)) : Infinity;
-  var h = Math.floor(eta), m = Math.round((eta - h) * 60);
-  var txt = eta >= 24 ? Math.floor(eta/24) + " 天后" : (h + " 时 " + m + " 分后");
+  // 先整体四舍五入到分钟再拆分：否则 15 时 59.6 分会显示成「15 时 60 分后」
+  var totalMin = Math.round(eta * 60), h = Math.floor(totalMin / 60), m = totalMin % 60;
+  var txt = !totalMin ? "即将触顶" : h >= 24 ? Math.floor(h/24) + " 天 " + (h % 24) + " 时后" : (h + " 时 " + m + " 分后");
   var danger = eta * 3600 < toReset;
-  return '速率 <b>' + fmt(Math.round(rate.per_hour)) + "/时</b>（" + rate.span_min + " 分钟样本）"
-    + '<span class="sep">·</span>预计触顶 <b class="' + (danger ? "danger" : "") + '">' + txt + "</b>"
-    + (danger ? "" : ' <span class="safe">✓ 重置前够用</span>');
+  // 紧凑列宽下一行放不下「样本时长 + 触顶 + 够用」三段：样本时长与「重置前够用」结论放进提示框
+  return '速率 <b title="按最近 ' + rate.span_min + ' 分钟样本估算">' + fmt(Math.round(rate.per_hour)) + "/时</b>"
+    + '<span class="sep">·</span>预计触顶 <b class="' + (danger ? "danger" : "") + '"' + (danger ? "" : ' title="重置前够用"') + '>' + txt + "</b>";
 }
 
 /* ---- 局部更新渲染：DOM 只建一次，之后按字段打补丁（刷新不闪烁）---- */
 var built = { hero: false, heroErr: null, planN: -1, spark: {} };
-function sectionHTML(b) {
-  return '<div class="quotaSection">'
-    + '<div class="quotaHead"><span class="qLabel">' + esc(b.label || b.show_name || "") + '</span>'
-    + '<span class="qMeta"><span class="qPct"></span><span class="qReset"></span></span></div>'
+function sectionHTML(b, i) {
+  var mcp = b.id === "cp:mcp";
+  return '<div class="quotaSection" style="--qc:' + QUOTA_COLORS[i % QUOTA_COLORS.length] + '">'
+    + '<div class="qLabel">' + esc(b.label || b.show_name || "")
+    + (mcp ? '<i class="qInfo" title="ZCode 内置插件 MCP 的聚合调用额度，每日重置">i</i>' : "") + "</div>"
+    + '<div class="qHead"><span class="qPct"></span><span class="qReset"></span></div>'
     + '<div class="meter"><i style="width:0%"></i></div>'
-    + '<div class="qLine l1"></div><div class="qLine l2"></div><div class="sparkBox"></div></div>';
+    + '<div class="qLine l1"></div><div class="qLine l2"></div>'
+    + '<div class="sparkRow"><div class="sparkBox"></div><span class="sparkCap" title="近 48 小时已用量走势 · 本机定时采样；速率与触顶时间按最近样本估算">近 48 小时已用</span></div></div>';
 }
-function patchSection(el, b, l1html, l2html, sparkHtml, sparkKey) {
+function patchSection(el, b, i, l2html, sparkHtml, sparkKey) {
   if (!el) return;
-  var pct = el.querySelector(".qPct"), reset = el.querySelector(".qReset"),
+  var pct = remainPct(b), state = remainClass(pct), width = pct == null ? 0 : pct;
+  var pctEl = el.querySelector(".qPct"), reset = el.querySelector(".qReset"),
       bar = el.querySelector(".meter > i"), l1 = el.querySelector(".l1"),
-      l2 = el.querySelector(".l2"), sb = el.querySelector(".sparkBox");
-  pct.textContent = b.percent + "%";
-  pct.style.color = lvColor(b.percent);
-  reset.textContent = "重置 " + (b.reset_at ? until(b.reset_at, true) + "后" : "—");
+      l2 = el.querySelector(".l2"), sb = el.querySelector(".sparkBox"), cap = el.querySelector(".sparkCap");
+  // 首次补丁：先渲染 0% 再放行过渡，让进度条有从零增长的首载动画（之后刷新为平滑过渡到新值）
+  if (el.dataset.mInit !== "1" && bar) {
+    el.dataset.mInit = "1";
+    bar.style.transition = "none";
+    bar.style.width = "0%";
+    void bar.offsetWidth;
+    bar.style.transition = "";
+  }
+  el.querySelector(".qLabel").childNodes[0].nodeValue = b.label || b.show_name || "";
+  pctEl.textContent = remainTxt(pct);
+  pctEl.className = "qPct" + state;
+  reset.textContent = quotaResetText(b);
+  reset.hidden = !reset.textContent;
   reset.className = "qReset" + (b.reset_at && b.reset_at - Math.floor(Date.now() / 1000) < 1800 ? " soon" : "");
-  bar.style.width = b.percent + "%";
-  bar.className = lvClass(b.percent);
-  if (l1 && l1.innerHTML !== l1html) l1.innerHTML = l1html;
-  if (l2 && l2 && l2html && l2.innerHTML !== l2html) l2.innerHTML = l2html;
-  if (sb) { if (built.spark[sparkKey] !== sparkHtml) { built.spark[sparkKey] = sparkHtml; sb.innerHTML = sparkHtml; } }
+  if (bar.dataset.pct !== String(width)) {
+    bar.style.width = width + "%";
+    bar.dataset.pct = String(width);
+  }
+  bar.style.background = state === " crit" ? "var(--bad)" : QUOTA_COLORS[i % QUOTA_COLORS.length];
+  if (l1 && l1.innerHTML !== '剩余 <b>' + qNum(b.remaining) + "</b> / " + qNum(b.total) + quotaUnit(b)) l1.innerHTML = '剩余 <b>' + qNum(b.remaining) + "</b> / " + qNum(b.total) + quotaUnit(b);
+  if (l2 && l2html && l2.innerHTML !== l2html) l2.innerHTML = l2html;
+  var spark = sparkHtml || "";
+  if (sb && built.spark[sparkKey] !== spark) {
+    built.spark[sparkKey] = spark;
+    sb.innerHTML = spark;
+    if (cap) cap.textContent = spark ? "近 48 小时已用" : (l2html ? "走势采样中…" : "");
+    el.classList.toggle("noSpark", !spark && !l2html);
+  }
 }
 
 async function load() {
@@ -730,18 +889,18 @@ async function load() {
         hero.innerHTML = '<section class="card hero enter" style="--delay:0ms">'
           + '<div class="heroHead"><span class="providerPill"><i></i>GLM Coding Plan</span>'
           + '<span class="levelPill" id="cpLevel"></span>'
-          + '<span class="heroStatus">付费编程套餐 · bigmodel.cn</span></div>'
+          + '<span class="heroStatus">剩余额度 · 付费编程套餐 · bigmodel.cn</span></div>'
           + '<div class="quotaWrap" id="heroWrap"></div></section>';
         built.hero = true;
       }
       document.getElementById("cpLevel").textContent = esc(cp.level).toUpperCase();
       var wrap = document.getElementById("heroWrap");
-      if (wrap.children.length !== cp.limits.length) wrap.innerHTML = cp.limits.map(sectionHTML).join("");
+      // 列数决定卡片宽度上限（每列最宽 272px）：额度列不随面板无限拉宽，变窄时按列宽下限自动换行
+      wrap.parentElement.style.setProperty("--qcols", String(cp.limits.length));
+      if (wrap.children.length !== cp.limits.length) { wrap.innerHTML = cp.limits.map(sectionHTML).join(""); built.spark = {}; }
       cp.limits.forEach(function (b, i) {
-        patchSection(wrap.children[i], b,
-          "已用 <b>" + fmt(b.used) + "</b> / " + fmt(b.total) + '<span class="sep">·</span>剩余 <b>' + fmt(b.remaining) + "</b>",
-          etaParts(b, rates[b.id]),
-          sparkline(hist[b.id], lvColor(b.percent)), b.id);
+        patchSection(wrap.children[i], b, i, etaParts(b, rates[b.id]),
+          sparkline(hist[b.id], QUOTA_COLORS[i % QUOTA_COLORS.length]), b.id);
       });
     } else if (cp && cp.error) {
       if (built.heroErr !== cp.error) {
@@ -775,12 +934,8 @@ async function load() {
         card.querySelector(".life").textContent = "有效期至 " + (p.ends_at ? new Date(p.ends_at * 1000).toLocaleString("zh-CN") : "长期") + " · 剩 " + until(p.ends_at);
         var buckets = d.buckets.filter(function (b) { return b.plan_id === p.plan_id; });
         var pw = card.querySelector(".pwrap");
-        if (pw.children.length !== buckets.length) pw.innerHTML = buckets.map(function (b) { return sectionHTML(b); }).join("");
-        buckets.forEach(function (b, bi) {
-          patchSection(pw.children[bi], b,
-            "已用 <b>" + fmtK(b.used) + "</b> / " + fmtK(b.total) + '<span class="sep">·</span>剩余 <b>' + fmtK(b.remaining) + "</b>（" + b.percent + "%）",
-            "", "", b.id);
-        });
+        if (pw.children.length !== buckets.length) pw.innerHTML = buckets.map(sectionHTML).join("");
+        buckets.forEach(function (b, bi) { patchSection(pw.children[bi], b, bi, "", "", b.id); });
       });
     }
   } catch (e) {
@@ -991,10 +1146,13 @@ const server = http.createServer((req, res) => {
     return res.end(HTML);
   }
   if (req.url === "/api/usage") {
-    Promise.allSettled([fetchBalance(), fetchCodingPlan()])
-      .then(([bal, cp]) => {
+    Promise.allSettled([fetchBalance(), fetchCodingPlan(), fetchMcpQuota()])
+      .then(([bal, cp, mcp]) => {
         const out = bal.status === "fulfilled" ? normalizeBalance(bal.value) : { server_time: 0, plans: [], buckets: [] };
         out.coding_plan = cp.status === "fulfilled" ? cp.value : { error: cp.reason?.message || "获取失败" };
+        // ZCode MCP 额度并入编程套餐的额度位（排在两个窗口之后）；取不到时不出这一列，与面板/官方一致
+        const mcpLimit = mcp.status === "fulfilled" ? mcp.value : null;
+        if (mcpLimit && !out.coding_plan.error) out.coding_plan = { ...out.coding_plan, limits: [...out.coding_plan.limits, mcpLimit] };
         out.balance_error = bal.status === "rejected" ? bal.reason?.message : undefined;
 
         // 历史采样 + 速率（Coding Plan 为主；免费套餐桶一并记录）

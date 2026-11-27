@@ -42,7 +42,7 @@ try { ({ DatabaseSync } = await import("node:sqlite")); } catch { /* 回退 CLI 
 
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const PANEL_URI = "ui://glm-usage/panel.html";
-const VERSION = "2.10.0";
+const VERSION = "2.10.1";
 const APP_VERSION = "3.18.2";
 const DASHBOARD_ORIGIN = "http://127.0.0.1:8791"; // 仅当用户自建网页版时提示用，不作为依赖
 
@@ -857,9 +857,9 @@ function buildPricingView(args) {
       // 现价是按别的条目应用来的（meta.name 记录来源条目）且与当前模型不是同一模型：面板标出，提示核实
       price_off_model: !!price && !!meta?.name && !sameModelVariant(norm, meta.name) };
   });
-  // 已配置但本地无调用记录的键也列出（便于查看来源/清理）
+  // 已配置但本地无调用记录的键也列出（便于查看来源/清理）；"*" 兜底价同样可设可查
   for (const norm of Object.keys(cfg.prices || {})) {
-    if (norm === "*" || seen.has(norm)) continue;
+    if (seen.has(norm)) continue;
     const meta = cfg.price_meta?.[norm] || null;
     localModels.push({ model: norm, norm, calls: 0, in_t: 0, out_t: 0, price: cfg.prices[norm], meta, recs: recommendFor(norm, catalog, usdCny),
       price_off_model: !!cfg.prices[norm] && !!meta?.name && !sameModelVariant(norm, meta.name) });
@@ -873,7 +873,7 @@ function buildPricingView(args) {
       .sort((a, b) => (b[1].tier || 0) - (a[1].tier || 0) || a[0].localeCompare(b[0]))
       .slice(0, 30)
       .map(([key, rec]) => ({ key, name: rec.name || key, source: rec.source, vendor: rec.vendor || "", tier: rec.tier, cur: rec.cur, in: rec.in, out: rec.out, cr: rec.cr ?? null, cw: rec.cw ?? null, note: rec.note || "",
-        price_cny: toCny(rec, usdCny) }));
+        price_cny: toCny(rec, usdCny), same_version: sameModelVariant(query, key) }));
   }
   return out;
 }
@@ -892,7 +892,9 @@ function setPrices(args) {
     // 原型链污染防护：对这三个键做 cfg.prices[key]=... 会改写对象原型而非新增普通属性，一律跳过
     if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
     if (!key) continue;
-    if (key === "*") { if (pair == null) { delete cfg.prices["*"]; delete cfg.price_meta["*"]; removed++; } continue; }
+    if (key === "*") { // "*" 兜底价同样可设置（priceFor 在模型未单配时读它）；null 仍为移除。旧实现对非 null 静默忽略
+      if (pair == null) { delete cfg.prices["*"]; delete cfg.price_meta["*"]; removed++; continue; }
+    }
     if (pair == null) { delete cfg.prices[key]; delete cfg.price_meta[key]; removed++; continue; }
     // [输入, 输出] 必填；[缓存读, 缓存写] 可选（null 占位 = 未配置）。逐位校验、只裁剪尾部 null：
     // 内部 null 必须保留（[in,out,null,cw] 表示缓存读未配置而缓存写已配置；costFrom 对缓存读按

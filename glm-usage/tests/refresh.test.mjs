@@ -161,6 +161,9 @@ test('额度列按剩余口径展示：百分比读数、告警分级、重置�
   assert.match(r.etaParts({total:1000,used:600,reset_at:now+3600*30},{per_hour:400/15.9936,span_min:30}),/16 时 0 分后/); // 15 时 59.6 分进位，不出现「60 分」
   assert.match(r.etaParts({total:1000,used:600,reset_at:now+3600*80},{per_hour:400/50.5,span_min:30}),/2 天 2 时后/); // 超过一天给出天与时
   assert.match(r.etaParts({total:1000,used:999.9,reset_at:now+3600},{per_hour:1000,span_min:30}),/即将触顶/);
+  assert.match(r.etaParts({total:1000,used:1000},{per_hour:100,span_min:30}),/已触顶，等待重置/); // 用尽：不显示负时长
+  assert.match(r.etaParts({total:1000,used:1200},undefined),/已触顶，等待重置/); // 超量且无速率样本同样收敛
+  assert.doesNotMatch(r.etaParts({total:1000,used:1200},{}),/-\d/);
   assert.equal(r.sparkline([],'red','k'),'');assert.match(r.sparkline([[now,1],[now+60,2]],'red','k'),/^<svg/); // 采样不足不占位
   assert.equal(r.qNum(300000),'300,000');assert.equal(r.qNum(150000000),'1.50 亿');
   assert.equal(r.quotaUnit({id:'cp:mcp'}),' 次');assert.equal(r.quotaUnit({id:'cp:0'}),'');

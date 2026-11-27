@@ -67,7 +67,7 @@ function renderPricing() {
   applyAll.textContent = unpricedWithRec.length ? `全部应用推荐（${unpricedWithRec.length}）` : '全部应用推荐';
   patchHTML('priceModels', models.map((m, i) => {
     const rec = pricePrimary(m), refs = (m.recs || []).filter(r => r !== rec), altOpen = pricing.alt[i], editing = pricing.editing === i;
-    const cacheUpdatable = m.price && m.price[2] == null && rec?.price_cny?.[2] != null; // 旧价缺缓存位而目录已收录
+    const cacheUpdatable = m.price && (m.price[2] == null || m.price[3] == null) && rec?.price_cny && (rec.price_cny[2] != null || rec.price_cny[3] != null); // 本地缺缓存位而目录已收录
     // 现价是按别的模型条目应用来的（如旧版推荐把 glm-5.4 匹配到 glm-4.5 的价）：标出取自哪个条目，提示核实
     const offModel = m.price && m.price_off_model;
     const offTip = offModel ? `<span class="priceWarn" data-tip="这笔现价是按 ${m.meta.name} 的价应用来的，与 ${m.model} 不是同一版本/档位，费用估算可能偏差较大。请核实后手动定价，或移除后等待同版本价格收录">取自 ${esc(m.meta.name)}，非同一模型</span>` : '';
@@ -78,7 +78,7 @@ function renderPricing() {
       `<div class="prRec">${rec
         ? priceChip(rec) + `<button class="textButton" data-apply="${i}">应用</button>${refs.length ? `<button class="textButton" data-alt="${i}">${altOpen ? '收起' : '备选 ' + refs.length}</button>` : ''}`
         : (refs.length ? `<span class="muted">无同版本价格</span><button class="textButton" data-alt="${i}">${altOpen ? '收起参考' : '参考 ' + refs.length}</button>` : '<span class="muted">目录中无匹配</span>')}</div>`,
-      `<div class="prOps"><button class="textButton" data-edit="${i}">${m.price ? '编辑' : '手动定价'}</button>${cacheUpdatable ? `<button class="textButton" data-cache="${i}" title="保留当前输入/输出价，仅补入目录收录的缓存读/写价">补缓存价</button>` : ''}${m.price ? `<button class="textButton" data-remove="${i}">移除</button>` : ''}</div>`,
+      `<div class="prOps"><button class="textButton" data-edit="${i}">${m.price ? '编辑' : '手动定价'}</button>${cacheUpdatable ? `<button class="textButton" data-cache="${i}" title="保留当前价格，仅补入目录收录而本地缺失的缓存读/写价">补缓存价</button>` : ''}${m.price ? `<button class="textButton" data-remove="${i}">移除</button>` : ''}</div>`,
       altOpen && refs.length ? `<div class="priceAlt">${refs.map((r) => `<div class="priceAltRow">${priceChip(r)}<span class="muted">${esc(r.name)} · ${PRICE_SRC[r.source]}${r.tier === 2 ? ' · 官方线' : ' · 中转'}</span><button class="textButton" data-apply-alt="${i}:${(m.recs || []).indexOf(r)}">应用</button></div>`).join('')}</div>` : '',
       editing ? `<div class="priceEdit"><input type="number" step="0.01" min="0" id="peIn" value="${m.price ? m.price[0] : rec?.price_cny[0] ?? ''}" placeholder="输入 ¥/百万"><input type="number" step="0.01" min="0" id="peOut" value="${m.price ? m.price[1] : rec?.price_cny[1] ?? ''}" placeholder="输出 ¥/百万"><input type="number" step="0.01" min="0" id="peCr" value="${m.price?.[2] ?? rec?.price_cny[2] ?? ''}" placeholder="缓存读（可选）"><input type="number" step="0.01" min="0" id="peCw" value="${m.price?.[3] ?? rec?.price_cny[3] ?? ''}" placeholder="缓存写（可选）"><button data-save="${i}">保存</button><button class="textButton" data-cancel="1">取消</button><span class="muted">口径：¥ 每百万 tokens · 缓存留空按输入价估算</span></div>` : '',
       `</div>`].join('');
@@ -172,12 +172,12 @@ function bootPricing() {
       return;
     }
     const cacheBtn = e.target.closest('[data-cache]');
-    if (cacheBtn) { // 保留当前输入/输出价，仅补入目录缓存价（应用仍需显式点击，与「同步≠应用」口径一致）
+    if (cacheBtn) { // 逐位合并：已有缓存价保留，只补缺失的位（整体替换会静默丢掉已配的缓存写价）
       const m = pricing.data.local_models[Number(cacheBtn.dataset.cache)], rec = pricePrimary(m);
       if (m && rec) {
-        // 直接发送原始 4 元组：服务端逐位校验并只裁剪尾部 null，本地过滤会把内部 null 前移造成缓存读/写错位
-        const arr = [m.price[0], m.price[1], rec.price_cny[2], rec.price_cny[3]];
-        applyPrices({ [m.norm]: arr }, { [m.norm]: { ...(m.meta || {}), at: Date.now(), note: '补缓存价（输入/输出价不变）' } });
+        const cur = m.price, ref = rec.price_cny;
+        const arr = [cur[0], cur[1], cur[2] ?? ref[2] ?? null, cur[3] ?? ref[3] ?? null];
+        applyPrices({ [m.norm]: arr }, { [m.norm]: { ...(m.meta || {}), at: Date.now(), note: '补缓存价（保留已有缓存位）' } });
       }
       return;
     }

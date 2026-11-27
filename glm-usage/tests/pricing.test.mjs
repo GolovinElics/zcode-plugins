@@ -176,9 +176,23 @@ test('MCP end-to-end: set/get/apply recommendations persist normalized keys in c
     assert.ok(row); assert.deepEqual(row.price, [8, 28]);
     assert.ok(row.recs.length >= 1 && row.recs[0].confidence === 100); // 内置推荐命中
 
+    // 检索结果按「与检索词是否同一模型」标注：完整 key 命中为 true，家族前缀下各条目互为不同模型
+    const exactSearch = await client.call('get_pricing', { query: 'gpt-5.2' });
+    assert.equal(exactSearch.search.find(s => s.key === 'gpt-5.2').same_version, true);
     const search = await client.call('get_pricing', { query: 'gpt' });
     assert.ok(search.search.some(s => s.key === 'gpt-5.2'));
+    assert.equal(search.search.find(s => s.key === 'gpt-5.2').same_version, false);
+    assert.equal(search.search.find(s => s.key === 'gpt-5.1').same_version, false);
     assert.equal(after.local_models.find(m => m.norm === 'gpt-5.2').price_off_model, false); // 手动设置、无来源条目：正常
+
+    // "*" 兜底价可设置（priceFor 在模型未单配时读它）；旧实现静默忽略非 null 的 "*"
+    await client.call('set_prices', { prices: { '*': [3, 9] }, meta: { '*': { source: 'manual', at: 2 } } });
+    const starCfg = JSON.parse(readFileSync(join(root, 'data/config.json'), 'utf8'));
+    assert.deepEqual(starCfg.prices['*'], [3, 9]);
+    const starRow = (await client.call('get_pricing')).local_models.find(m => m.norm === '*');
+    assert.ok(starRow && Array.isArray(starRow.price)); // 配置键即使无调用记录也列出
+    await client.call('set_prices', { prices: { '*': null } });
+    assert.ok(!Object.hasOwn(JSON.parse(readFileSync(join(root, 'data/config.json'), 'utf8')).prices, '*'));
 
     // 复现 glm-5.4 ← glm-4.5 的误匹配：现价按别的模型条目应用而来 → 行上标出；推荐里没有能当首选的条目
     await client.call('set_prices', { prices: { 'glm-5.4': [2, 8] }, meta: { 'glm-5.4': { source: 'builtin', at: 1, name: 'glm-4.5' } } });
