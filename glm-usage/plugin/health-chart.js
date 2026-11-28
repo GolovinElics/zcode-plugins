@@ -36,7 +36,9 @@ function healthChart(data, { escape, curve }) {
       else if (segment.length) svg += `<circle cx="${segment[0][0]}" cy="${segment[0][1]}" r="2.5" fill="${color}"/>`;
       segment = [];
     };
-    dates.forEach((_, i) => { if (valid(series[i])) segment.push([x(i), y(series[i])]); else finish(); }); finish();
+    // 实际速率（filled）：当天没用就是无采样而非零速，跨过空缺日把前后采样日连起来（tooltip 仍标「未采样」）；
+    // 官方两线照旧遇缺口断开——「未报告」是被上游如实缺席，不该由本机补形
+    dates.forEach((_, i) => { if (valid(series[i])) segment.push([x(i), y(series[i])]); else if (!filled) finish(); }); finish();
   }
   const every = Math.max(1, Math.ceil((count - 1) / 4));
   const indexes = [...new Set([0, ...dates.map((_, i) => i).filter(i => i % every === 0), count - 1])];

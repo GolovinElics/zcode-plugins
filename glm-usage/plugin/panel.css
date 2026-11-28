@@ -124,6 +124,10 @@
   .providerPill i { width:8px; height:8px; border-radius:3px; background:linear-gradient(135deg,var(--mid),var(--prim,#8b8680)); flex:none; }
   .levelPill { font-size:10.5px; font-weight:700; letter-spacing:1.2px; padding:2px 9px; border-radius:var(--radius-full); color:var(--sub); background:color-mix(in srgb,var(--fg) 7%,transparent); border:1px solid var(--bd); }
   .heroStatus { font-size:11.5px; color:var(--dim); margin-left:auto; white-space:nowrap; }
+  /* 重置机会徽章：官方「剩余额度」卡同款绿色圆角 pill；按类型并排（5 小时 / 周） */
+  .resetBadges { display:inline-flex; align-items:center; gap:6px; min-width:0; flex-wrap:wrap; }
+  .resetBadge { display:inline-flex; align-items:center; gap:5px; height:20px; padding:0 9px; border-radius:var(--radius-full); font-size:11px; font-weight:600; color:var(--ok); background:color-mix(in srgb,var(--ok) 12%,transparent); border:1px solid color-mix(in srgb,var(--ok) 32%,transparent); white-space:nowrap; cursor:help; }
+  .resetBadge i { width:5px; height:5px; border-radius:2px; background:var(--ok); flex:none; }
   /* 额度列：auto-fit 网格，列宽下限 216px——面板变窄时列数随可用宽度回落（3 → 2 → 1），放不下的列换到下一行；
      上限靠卡片宽度封顶（见下方 #hero .hero）。轨道上限必须写 1fr：Chromium 按「上限」推算能放几列，
      写成固定值会让列在还有余量时提前换行 */

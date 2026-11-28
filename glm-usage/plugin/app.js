@@ -289,7 +289,7 @@ function etaParts(b, rate){
 }
 
 /* ---- 用量页 ---- */
-var built = { hero: false, heroErr: null, planN: -1, spark: {} };
+var built = { hero: false, heroErr: null, resetHTML: null, planN: -1, spark: {} };
 /* 额度列统一按「剩余」口径展示（对齐官方「剩余额度」卡）：大字与进度条都是剩余占比。
    常态用各列的身份色（蓝 / 绿 / 橙，与官方一致），剩余偏低时才切到告警色。 */
 var QUOTA_COLORS = ["var(--acc)", "var(--ok)", "var(--c-schema)"];
@@ -306,6 +306,27 @@ function quotaResetText(b) {
   if (left <= 0) return "即将重置";
   if (left > 20 * 3600) { var d = new Date(b.reset_at * 1000); return (d.getMonth() + 1) + "月" + d.getDate() + "日重置"; }
   return (left >= 3600 ? Math.floor(left / 3600) + " 时 " : "") + Math.floor(left % 3600 / 60) + " 分后重置";
+}
+/* 重置机会徽章（数据源：GET /api/v1/coding-plan/reset/status，只读）：对齐官方「剩余额度」卡标题旁
+   的重置徽章，但按类型分开——剩余时间对应「5 小时额度重置」还是「周额度重置」一目了然。
+   徽章仅查询展示，面板不提供任何触发重置的入口（/use、/opportunity 是写操作，插件绝不调用）。 */
+function resetLeftText(ms) {
+  var left = ms - Date.now();
+  if (left <= 0) return "即将过期";
+  // 官方同口径：先对秒向上取整再按显示单位向下取整——29 天 0 小时读作「剩余 29 天」，不进位成 30
+  if (left >= 86400000) return Math.floor(left / 86400000) + " 天";
+  if (left >= 3600000) return Math.floor(left / 3600000) + " 时 " + Math.floor(left % 3600000 / 60000) + " 分";
+  return Math.max(1, Math.floor(left / 60000)) + " 分";
+}
+function resetBadgesHTML(reset) {
+  if (!reset) return "";
+  var out = "";
+  for (var o of [[reset.five_hour, "5 小时额度重置"], [reset.week, "周额度重置"]]) {
+    if (o[0] && o[0].count > 0 && o[0].expire_at > Date.now())
+      out += '<span class="resetBadge" data-tip="套餐自带的手动重置机会，到期未用作废；面板仅查询展示，不会触发重置" aria-label="套餐自带的手动重置机会，到期未用作废；面板仅查询展示，不会触发重置"><i></i>'
+        + o[1] + " ×" + o[0].count + " · 剩余 " + resetLeftText(o[0].expire_at) + "</span>";
+  }
+  return out;
 }
 function sectionHTML(b, i) {
   var mcp = b.id === "cp:mcp";
@@ -376,12 +397,20 @@ async function load() {
         hero.innerHTML = '<section class="card hero" style="--delay:0ms">'
           + '<div class="heroHead"><span class="providerPill"><i></i>GLM Coding Plan</span>'
           + '<span class="levelPill" id="cpLevel"></span>'
+          + '<span class="resetBadges" id="cpReset" hidden></span>'
           + '<span class="heroStatus">剩余额度 · 付费编程套餐 · bigmodel.cn</span></div>'
           + '<div class="quotaWrap" id="heroWrap"></div></section>';
         built.hero = true;
         animateSwap(hero); /* 骨架→内容首次落位轻柔沉降 */
       }
       document.getElementById("cpLevel").textContent = esc(cp.level).toUpperCase();
+      // 重置徽章：按类型展示剩余机会与有效期倒计时（字符串变化才重写，倒计时随轮询自然走秒）
+      var resetEl = document.getElementById("cpReset");
+      if (resetEl) {
+        var badges = resetBadgesHTML(cp.reset);
+        if (built.resetHTML !== badges) { built.resetHTML = badges; resetEl.innerHTML = badges; }
+        resetEl.hidden = !badges;
+      }
       var wrap = document.getElementById("heroWrap");
       // 列数决定卡片宽度上限（每列最宽 272px）：额度列不随面板无限拉宽，面板变窄时按列宽下限自动换行
       wrap.parentElement.style.setProperty("--qcols", String(cp.limits.length));
@@ -392,10 +421,10 @@ async function load() {
       });
     } else if (cp && cp.error) {
       if (built.heroErr !== cp.error) {
-        built.hero = false; built.heroErr = cp.error; built.spark = {};
+        built.hero = false; built.heroErr = cp.error; built.resetHTML = null; built.spark = {};
         hero.innerHTML = '<section class="card hero"><div class="heroHead"><span class="providerPill"><i></i>GLM Coding Plan</span></div><div class="quotaSection"><span class="qLine">⚠ ' + esc(cp.error) + "</span></div></section>";
       }
-    } else { hero.innerHTML = ""; built.hero = false; }
+    } else { hero.innerHTML = ""; built.hero = false; built.resetHTML = null; }
 
     var box = document.getElementById("plans");
     if (!d.plans.length && !d.buckets.length) {

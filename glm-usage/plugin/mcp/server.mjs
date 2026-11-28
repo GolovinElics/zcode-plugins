@@ -42,7 +42,7 @@ try { ({ DatabaseSync } = await import("node:sqlite")); } catch { /* 回退 CLI 
 
 const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const PANEL_URI = "ui://glm-usage/panel.html";
-const VERSION = "2.10.1";
+const VERSION = "2.10.2";
 const APP_VERSION = "3.18.2";
 const DASHBOARD_ORIGIN = "http://127.0.0.1:8791"; // 仅当用户自建网页版时提示用，不作为依赖
 
@@ -332,6 +332,63 @@ async function fetchMcpQuota({ getJson = (url, headers) => httpsGetJson(url, hea
 }
 function resetMcpMemo() { _mcpStrategy = null; _mcpFailMemo = null; }
 
+/* ZCode 重置机会：官方「剩余额度」卡标题旁的重置徽章数据源。
+ * 接口取自官方应用：GET zcode.z.ai/api/v1/coding-plan/reset/status（请求头与 MCP 用量接口同族），
+ * 返回 available_five_hour_resets / available_week_resets（各带 expire_at 毫秒）、
+ * latest_*_reset_history 与 server_time（秒）。按类型分开展示——剩余时间对应的是
+ * 「5 小时额度重置」还是「周额度重置」一目了然。
+ * 只读红线：仅调用 GET /status；/use 与 /opportunity 是消耗/占用重置机会的写操作，绝不触碰，
+ * 面板徽章也只做查询展示，不提供任何触发重置的入口。 */
+const RESET_STATUS_URL = "https://zcode.z.ai/api/v1/coding-plan/reset/status";
+const RESET_OK_TTL_MS = 60 * 1000; // 成功结果短缓存：机会读数低频变化，别让面板 3s 轮询放大请求量
+let _resetStrategy = null, _resetFailMemo = null, _resetMemo = null;
+
+function parseResetStatus(json, nowMs = Date.now()) {
+  const d = json?.data;
+  if (!json || json.code !== 0 || !d) return null;
+  // 每类机会取未过期（expire_at 为毫秒）里最早到期的那个作为剩余时间读数
+  const pick = (list) => {
+    const times = (Array.isArray(list) ? list : [])
+      .map((o) => Number(o?.expire_at))
+      .filter((t) => Number.isFinite(t) && t > nowMs)
+      .sort((a, b) => a - b);
+    return times.length ? { count: times.length, expire_at: times[0] } : null;
+  };
+  return {
+    five_hour: pick(d.available_five_hour_resets),
+    week: pick(d.available_week_resets),
+    server_time: Number(d.server_time) > 0 ? Math.floor(d.server_time) : null,
+  };
+}
+async function fetchResetStatus({ getJson = (url, headers) => httpsGetJson(url, headers, { includeStatus: true }), candidates = mcpCandidates, now = Date.now } = {}) {
+  if (_resetMemo && now() - _resetMemo.at < RESET_OK_TTL_MS) return _resetMemo.value;
+  if (_resetFailMemo && now() - _resetFailMemo.at < _resetFailMemo.ms) return null;
+  const list = candidates();
+  const ordered = [];
+  if (_resetStrategy && now() - _resetStrategy.at < MCP_STRATEGY_OK_MS) {
+    const hit = list.find((c) => c.identity === _resetStrategy.identity && c.plan === _resetStrategy.plan);
+    if (hit) ordered.push(hit);
+  }
+  for (const c of list) if (!ordered.includes(c)) ordered.push(c);
+  let networkFailed = false;
+  for (const c of ordered) {
+    let res;
+    try { res = await withTimeout(getJson(RESET_STATUS_URL, c.headers), MCP_TIMEOUT_MS); }
+    catch { networkFailed = true; break; }
+    const parsed = parseResetStatus(res?.data);
+    if (parsed) {
+      _resetStrategy = { at: now(), identity: c.identity, plan: c.plan };
+      _resetFailMemo = null;
+      _resetMemo = { at: now(), value: parsed };
+      return parsed;
+    }
+    if (c === ordered[0] && _resetStrategy) _resetStrategy = null;
+  }
+  _resetFailMemo = { at: now(), ms: networkFailed ? MCP_NET_FAIL_MS : MCP_AUTH_FAIL_MS };
+  return null;
+}
+function resetResetMemo() { _resetStrategy = null; _resetFailMemo = null; _resetMemo = null; }
+
 /* ZCode 按「提供方家族」分账号：~/.zcode/v2/config.json 里 provider.<builtin:xxx>.options.apiKey
  * 是应用自身发起对应家族流量所用凭据（如 builtin:bigmodel-start-plan 的 JWT），而 zcodejwttoken
  * 属于 oauth:active_provider 当前家族。billing/balance 的 plans/balances 只返回凭据所属账号的
@@ -482,7 +539,7 @@ function actualRateMap(fromMs, untilMs) {
   return map;
 }
 
-// 把按日实际速率对齐到 xTime 轴（同日对位，无本地数据为 null，不跨缺口连线）
+// 把按日实际速率对齐到 xTime 轴（同日对位，无本地数据为 null；缺口由图表层跨过连线，数据不造假）
 function alignActualSeries(xTime, map) {
   const actual = [], actualN = [];
   for (const t of xTime) {
@@ -683,13 +740,16 @@ let _usagePending = null;
 function buildUsagePayload() {
   if (_usagePending) return _usagePending;
   _usagePending = (async () => {
-    const [bal, cp, mcp] = await Promise.allSettled([fetchBalance(), fetchCodingPlan(), fetchMcpQuota()]);
+    const [bal, cp, mcp, rst] = await Promise.allSettled([fetchBalance(), fetchCodingPlan(), fetchMcpQuota(), fetchResetStatus()]);
     const out = bal.status === "fulfilled" ? normalizeBalance(bal.value) : { server_time: 0, fetched_at: Date.now(), plans: [], buckets: [] };
     out.coding_plan = cp.status === "fulfilled" ? cp.value : { error: cp.reason?.message || "获取失败" };
     // ZCode MCP 额度并入编程套餐的额度位（排在两个窗口之后）：速率估算、历史采样与面板列随之复用同一套逻辑；
     // 取不到（未登录对应家族、接口被拒或网络失败）时不出这一列，与官方一致
     const mcpLimit = mcp.status === "fulfilled" ? mcp.value : null;
     if (mcpLimit && !out.coding_plan.error) out.coding_plan = { ...out.coding_plan, limits: [...out.coding_plan.limits, mcpLimit] };
+    // 重置机会并入编程套餐载荷（按类型分开）：取不到时不出徽章，与 MCP 列同样按可用性降级
+    const resetStatus = rst.status === "fulfilled" ? rst.value : null;
+    if (resetStatus && !out.coding_plan.error) out.coding_plan = { ...out.coding_plan, reset: resetStatus };
     out.balance_error = bal.status === "rejected" ? bal.reason?.message : undefined;
 
     const current = new Map();
@@ -2138,6 +2198,10 @@ async function usageText() {
         (rate ? ` · 速率 ${Math.round(rate.per_hour)}/时` : "") +
         (l.reset_at ? ` · 重置 ${new Date(l.reset_at * 1000).toLocaleString("zh-CN")}` : ""));
     }
+    if (cp.reset) for (const [type, label] of [["five_hour", "5 小时额度重置"], ["week", "周额度重置"]]) {
+      const o = cp.reset[type];
+      if (o) lines.push(`  ${label}: ${o.count} 次 · ${new Date(o.expire_at).toLocaleString("zh-CN")} 前有效`);
+    }
   } else if (cp) lines.push(`GLM Coding Plan: 获取失败（${cp.error}）`);
   for (const p of d.plans || []) {
     lines.push(`${p.name}（${p.status === "active" ? "生效中" : p.status}）`);
@@ -2377,4 +2441,5 @@ export const __internals = {
   fetchHealth, fetchInsights, fetchFleet, ensureActivityBuckets, activityTop, activityPickSessions, q, openDb,
   loadProviderApiKeys,
   parseMcpUsage, mcpHeaders, fetchMcpQuota, resetMcpMemo,
+  parseResetStatus, fetchResetStatus, resetResetMemo,
 };

@@ -6,7 +6,7 @@ const helpers = {
   escape: s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
   curve: points => 'M' + points.map(p => p.join(',')).join('L'),
 };
-test('health chart handles missing samples without connecting across gaps or scaling labels', () => {
+test('health chart keeps official lines broken at gaps and typography out of the scalable SVG', () => {
   const html = chart.healthChart({ xTime: ['2026-11-12','2026-11-13','2026-11-14'], proMax: [120, null, 130], lite: [90, 95, 100] }, helpers);
   assert(!html.includes('<text')); // typography belongs to HTML, not the scalable SVG
   assert(!html.includes('NaN'));
@@ -29,6 +29,12 @@ test('actual rate draws as a baseline-filled series with per-day tooltip counts'
   assert.equal((html.match(/drawLine/g) || []).length, 3); // 实际 + Max/Pro + Lite 三条线
   assert(html.includes('实际：64.2 tokens/s（60 次）'));
   assert(html.includes('实际：未采样')); // xTime 有但当天无本地样本
+});
+test('actual series bridges across unused days instead of breaking (官方线遇缺口仍断开)', () => {
+  const html = chart.healthChart({ xTime: ['2026-11-22','2026-11-23','2026-11-24','2026-11-25','2026-11-26','2026-11-27','2026-11-28'], proMax:[120,121,122,123,124,125,126], lite:[95,96,97,98,99,100,101], actual:[65,66,null,null,null,55,105], actualN:[80,90,null,null,null,70,135] }, helpers);
+  assert.equal((html.match(/drawLine/g) || []).length, 3); // 实际线跨空缺连成一条，官方两线各一条
+  assert.equal((html.match(/areaFill/g) || []).length, 1); // 填充同样只一片，不在空缺日断开
+  assert(html.includes('实际：未采样')); // 空缺日的 tooltip 仍是「未采样」，不补造数据
 });
 test('actual-only payload still renders when the official snapshot is unavailable', () => {
   const html = chart.healthChart({ xTime: ['2026-11-15','2026-11-16'], lite:[], proMax:[], actual:[70,72.5] }, helpers);
